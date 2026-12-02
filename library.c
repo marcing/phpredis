@@ -7,12 +7,30 @@
 #include "common.h"
 #include "php_network.h"
 #include <sys/types.h>
+#include <errno.h>
+#include <limits.h>
 
 #ifdef HAVE_REDIS_IGBINARY
 #include "igbinary/igbinary.h"
 #endif
 #ifdef HAVE_REDIS_MSGPACK
 #include "msgpack/php_msgpack.h"
+#endif
+#ifdef HAVE_REDIS_PHPSER
+#include "phpser/php_phpser_api.h"
+
+#define REDIS_PHPSER_CONTEXT "redis"
+
+/* phpser has no API that reports whether signing is active, so apply its own
+ * rule: a non-empty phpser.key means values must verify.  A key shorter than
+ * phpser accepts also counts, because phpser then rejects every value with a
+ * plain PHPSER_API_ERR, and the raw bytes behind it were never verified. */
+static int redis_phpser_signed(void) {
+    zend_ini_entry *entry = zend_hash_str_find_ptr(
+        EG(ini_directives), "phpser.key", sizeof("phpser.key") - 1);
+
+    return entry && entry->value && ZSTR_LEN(entry->value) > 0;
+}
 #endif
 
 #ifdef HAVE_REDIS_LZF
@@ -48,7 +66,6 @@
 #endif
 
 #include <zend_exceptions.h>
-#include "php_redis.h"
 #include "library.h"
 #include "redis_commands.h"
 
@@ -57,12 +74,6 @@
 #endif
 
 #include <ext/hash/php_hash.h>
-
-#if PHP_VERSION_ID < 80400
-#include <ext/standard/php_rand.h>
-#else
-#include <ext/random/php_random.h>
-#endif
 
 #define UNSERIALIZE_NONE 0
 #define UNSERIALIZE_KEYS 1
@@ -91,9 +102,10 @@
 /** Set return value to false in case of we are in atomic mode or add FALSE to output array in pipeline mode */
 #define REDIS_RESPONSE_ERROR(redis_sock, z_tab) \
     do { \
-        if (IS_ATOMIC(redis_sock)) { \
+        if (redis_sock_is_atomic(redis_sock)) { \
             RETVAL_FALSE; \
         } else { \
+            ZEND_ASSERT(z_tab != NULL); \
             add_next_index_bool(z_tab, 0); \
         } \
     } while (0)
@@ -101,10 +113,11 @@
 /** Set return value to `zval` in case of we are in atomic mode or add `zval` to output array in pipeline mode */
 #define REDIS_RETURN_ZVAL(redis_sock, z_tab, zval) \
     do { \
-        if (IS_ATOMIC(redis_sock)) { \
+        if (redis_sock_is_atomic(redis_sock)) { \
             /* Move value of `zval` to `return_value` */ \
             ZVAL_COPY_VALUE(return_value, &zval); \
         } else { \
+            ZEND_ASSERT(z_tab != NULL); \
             zend_hash_next_index_insert_new(Z_ARRVAL_P(z_tab), &zval); \
         } \
     } while (0)
@@ -121,25 +134,22 @@ extern zend_class_entry *redis_exception_ce;
 
 extern int le_redis_pconnect;
 
+const RedisCmdCtx redis_empty_ctx = {0};
+
 static int redis_mbulk_reply_zipped_raw_variant(RedisSock *redis_sock, zval *zret, int count);
 
 static int redis_bulk_resp_to_zval(RedisSock *redis_sock, zval *zdst,
     int *dstlen) ;
 
-/* Register a persistent resource in a a way that works for every PHP 7 version. */
-void redis_register_persistent_resource(zend_string *id, void *ptr, int le_id) {
-    zend_register_persistent_resource(ZSTR_VAL(id), ZSTR_LEN(id), ptr, le_id);
-}
-
 static ConnectionPool *
-redis_sock_get_connection_pool(RedisSock *redis_sock)
+redis_sock_get_connection_pool(const RedisSock *redis_sock)
 {
     ConnectionPool *pool;
-    zend_resource *le;
+    const zend_resource *le;
     zend_string *persistent_id;
 
     /* Generate our unique pool id depending on configuration */
-    persistent_id = redis_pool_spprintf(redis_sock, INI_STR("redis.pconnect.pool_pattern"));
+    persistent_id = redis_pool_spprintf(redis_sock, zend_ini_string_literal("redis.pconnect.pool_pattern"));
 
     /* Return early if we can find the pool */
     if ((le = zend_hash_find_ptr(&EG(persistent_list), persistent_id))) {
@@ -150,9 +160,12 @@ redis_sock_get_connection_pool(RedisSock *redis_sock)
     /* Create the pool and store it in our persistent list */
     pool = pecalloc(1, sizeof(*pool), 1);
     zend_llist_init(&pool->list, sizeof(php_stream *), NULL, 1);
-    redis_register_persistent_resource(persistent_id, pool, le_redis_pconnect);
+    zend_register_persistent_resource(ZSTR_VAL(persistent_id),
+                                      ZSTR_LEN(persistent_id),
+                                      pool, le_redis_pconnect);
 
     zend_string_release(persistent_id);
+
     return pool;
 }
 
@@ -173,17 +186,18 @@ static int redis_sock_response_ok(RedisSock *redis_sock, char *buf, int buf_size
 /* Helper to select the proper DB number */
 static int redis_select_db(RedisSock *redis_sock) {
     char response[4096];
-    smart_string cmd = {0};
+    RedisCmd *cmd;
 
-    REDIS_CMD_INIT_SSTR_STATIC(&cmd, 1, "SELECT");
-    redis_cmd_append_sstr_long(&cmd, redis_sock->dbNumber);
+    cmd = redis_cmd_create_literal(redis_sock, "SELECT");
 
-    if (redis_sock_write(redis_sock, cmd.c, cmd.len) < 0) {
-        efree(cmd.c);
+    redis_cmd_cat_long(cmd, redis_sock->dbNumber);
+
+    if (redis_sock_write(redis_sock, redis_cmd_str(cmd), redis_cmd_len(cmd)) < 0) {
+        redis_cmd_free(cmd);
         return -1;
     }
 
-    efree(cmd.c);
+    redis_cmd_free(cmd);
 
     if (!redis_sock_response_ok(redis_sock, response, sizeof(response))) {
         return -1;
@@ -196,17 +210,21 @@ static int redis_select_db(RedisSock *redis_sock) {
  * append the new style AUTH <user> <password>, old style AUTH <password>, or
  * append no command at all.  Function returns 1 if we appended a command
  * and 0 otherwise. */
-static int redis_sock_append_auth(RedisSock *redis_sock, smart_string *str) {
+static int redis_sock_append_auth(const RedisSock *redis_sock, smart_str *str) {
+    int argc;
+
     /* We need a password at least */
     if (redis_sock->pass == NULL)
         return 0;
 
-    REDIS_CMD_INIT_SSTR_STATIC(str, !!redis_sock->user + !!redis_sock->pass, "AUTH");
+    argc = !!redis_sock->user + !!redis_sock->pass;
+
+    resp_str_cat_cmd_literal(str, "AUTH", argc);
 
     if (redis_sock->user)
-        redis_cmd_append_sstr_zstr(str, redis_sock->user);
+        resp_str_cat_zstr(str, redis_sock->user);
 
-    redis_cmd_append_sstr_zstr(str, redis_sock->pass);
+    resp_str_cat_zstr(str, redis_sock->pass);
 
     /* We appended a command */
     return 1;
@@ -222,7 +240,6 @@ redis_sock_set_auth(RedisSock *redis_sock, zend_string *user, zend_string *pass)
     redis_sock->user = user ? zend_string_copy(user) : NULL;
     redis_sock->pass = pass ? zend_string_copy(pass) : NULL;
 }
-
 
 PHP_REDIS_API void
 redis_sock_set_auth_zval(RedisSock *redis_sock, zval *zv) {
@@ -250,41 +267,68 @@ redis_sock_free_auth(RedisSock *redis_sock) {
     }
 }
 
-PHP_REDIS_API char *
-redis_sock_auth_cmd(RedisSock *redis_sock, int *cmdlen) {
-    smart_string cmd = {0};
+#if PHP_VERSION_ID < 80000
+static void redis_array_release(HashTable *ht) {
+    if (!ht || (GC_FLAGS(ht) & GC_IMMUTABLE)) {
+        return;
+    }
+
+    if (GC_DELREF(ht) == 0) {
+        zend_array_destroy(ht);
+    }
+}
+#else
+static inline void redis_array_release(HashTable *ht) {
+    zend_array_release(ht);
+}
+#endif
+
+
+void redis_sock_free_context(RedisSock *redis_sock) {
+    if (redis_sock->context == NULL)
+        return;
+
+    redis_array_release(redis_sock->context);
+    redis_sock->context = NULL;
+}
+
+PHP_REDIS_API zend_string *
+redis_sock_auth_cmd(const RedisSock *redis_sock) {
+    smart_str cmd = {0};
 
     if (redis_sock_append_auth(redis_sock, &cmd) == 0) {
         return NULL;
     }
 
-    *cmdlen = cmd.len;
-    return cmd.c;
+    return cmd.s;
 }
 
 /* Send Redis AUTH and process response */
 PHP_REDIS_API int redis_sock_auth(RedisSock *redis_sock) {
-    char *cmd, inbuf[4096];
-    int cmdlen;
+    zend_string *cmd;
+    char inbuf[4096];
 
-    if ((cmd = redis_sock_auth_cmd(redis_sock, &cmdlen)) == NULL)
+    if ((cmd = redis_sock_auth_cmd(redis_sock)) == NULL)
         return SUCCESS;
 
-    if (redis_sock_write(redis_sock, cmd, cmdlen) < 0) {
-        efree(cmd);
+    if (redis_sock_write(redis_sock, ZSTR_VAL(cmd), ZSTR_LEN(cmd)) < 0) {
+        zend_string_release(cmd);
         return FAILURE;
     }
-    efree(cmd);
+
+    zend_string_release(cmd);
 
     if (!redis_sock_response_ok(redis_sock, inbuf, sizeof(inbuf))) {
         return FAILURE;
     }
+
     return SUCCESS;
 }
 
-/* Helper function and macro to test a RedisSock error prefix. */
-#define REDIS_SOCK_ERRCMP_STATIC(rs, s) redis_sock_errcmp(rs, s, sizeof(s)-1)
-static int redis_sock_errcmp(RedisSock *redis_sock, const char *err, size_t errlen) {
+/* Helper function to test a RedisSock error prefix. */
+static zend_always_inline zend_bool
+redis_sock_errcmp(const RedisSock *redis_sock, const char *err, size_t errlen)
+{
     return ZSTR_LEN(redis_sock->err) >= errlen &&
            memcmp(ZSTR_VAL(redis_sock->err), err, errlen) == 0;
 }
@@ -297,7 +341,7 @@ static int redis_sock_errcmp(RedisSock *redis_sock, const char *err, size_t errl
  *    3) LOADING
  */
 static void
-redis_error_throw(RedisSock *redis_sock)
+redis_error_throw(const RedisSock *redis_sock)
 {
     /* Short circuit if we have no redis_sock or any error */
     if (redis_sock == NULL || redis_sock->err == NULL)
@@ -307,18 +351,18 @@ redis_error_throw(RedisSock *redis_sock)
      * but is actually an authentication error that we will want to throw
      * an exception for, so just short circuit if this is any other 'ERR'
      * prefixed error. */
-    if (REDIS_SOCK_ERRCMP_STATIC(redis_sock, "ERR") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "ERR AUTH")) return;
+    if (redis_sock_errcmp(redis_sock, ZEND_STRL("ERR")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("ERR AUTH"))) return;
 
     /* We may want to flip this logic and check for MASTERDOWN, AUTH,
      * and LOADING but that may have side effects (esp for things like
      * Disque) */
-    if (!REDIS_SOCK_ERRCMP_STATIC(redis_sock, "NOSCRIPT") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "NOQUORUM") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "NOGOODSLAVE") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "WRONGTYPE") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "BUSYGROUP") &&
-        !REDIS_SOCK_ERRCMP_STATIC(redis_sock, "NOGROUP"))
+    if (!redis_sock_errcmp(redis_sock, ZEND_STRL("NOSCRIPT")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("NOQUORUM")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("NOGOODSLAVE")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("WRONGTYPE")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("BUSYGROUP")) &&
+        !redis_sock_errcmp(redis_sock, ZEND_STRL("NOGROUP")))
     {
         REDIS_THROW_EXCEPTION(ZSTR_VAL(redis_sock->err), 0);
     }
@@ -342,7 +386,17 @@ read_mbulk_header(RedisSock *redis_sock, int *nelem)
         return FAILURE;
     }
 
-    *nelem = atoi(line + 1);
+    {
+        char *endptr;
+        long long n;
+
+        errno = 0;
+        n = strtoll(line + 1, &endptr, 10);
+        if (endptr == line + 1 || errno == ERANGE || n < -1 || n > INT_MAX) {
+            return FAILURE;
+        }
+        *nelem = (int)n;
+    }
 
     return SUCCESS;
 }
@@ -351,7 +405,7 @@ PHP_REDIS_API int
 redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
 {
     unsigned int retry_index;
-    char *errmsg;
+    const char *errmsg;
 
     if (!redis_sock || !redis_sock->stream || redis_sock->status == REDIS_SOCK_STATUS_FAILED) {
         if (!no_throw) {
@@ -390,7 +444,7 @@ redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
                 redis_sock_disconnect(redis_sock, 1, 0);
             }
             /* Sleep based on our backoff algorithm */
-            zend_ulong delay = redis_backoff_compute(&redis_sock->backoff, retry_index);
+            const zend_ulong delay = redis_backoff_compute(&redis_sock->backoff, retry_index);
             if (delay != 0)
                 usleep(delay);
 
@@ -431,8 +485,9 @@ redis_sock_read_scan_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
                            REDIS_SCAN_TYPE type, uint64_t *cursor)
 {
     REDIS_REPLY_TYPE reply_type;
-    long reply_info;
     char err[4096], *p_iter;
+    const RedisCmdCtx ctx = {0};
+    long long reply_info;
     size_t errlen;
 
     /* Our response should have two multibulk replies */
@@ -469,16 +524,16 @@ redis_sock_read_scan_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     switch(type) {
         case TYPE_SCAN:
             return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                redis_sock, NULL, NULL);
+                redis_sock, NULL, ctx);
         case TYPE_SSCAN:
             return redis_sock_read_multibulk_reply(
-                INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, NULL, NULL);
+                INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, NULL, ctx);
         case TYPE_ZSCAN:
             return redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                redis_sock, NULL, NULL);
+                redis_sock, NULL, ctx);
         case TYPE_HSCAN:
             return redis_mbulk_reply_zipped_vals(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                redis_sock, NULL, NULL);
+                redis_sock, NULL, ctx);
         default:
             return -1;
     }
@@ -486,17 +541,20 @@ redis_sock_read_scan_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 
 PHP_REDIS_API int
 redis_pubsub_response(INTERNAL_FUNCTION_PARAMETERS,
-                      RedisSock *redis_sock, zval *z_tab, void *ctx)
+                      RedisSock *redis_sock, zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_read_variant_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_mbulk_reply_zipped_keys_int(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_LONG:
+            return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                       z_tab, redis_empty_ctx);
+        case REDIS_CTX_VARIANT:
+            return redis_read_variant_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                            redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_ZIPPED_INT:
+            return redis_mbulk_reply_zipped_keys_int(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                     redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
@@ -506,15 +564,18 @@ ht_free_subs(zval *data)
     efree(Z_PTR_P(data));
 }
 
-PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
-                                    RedisSock *redis_sock, zval *z_tab,
-                                    void *ctx)
+PHP_REDIS_API int
+redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                         zval *z_tab, RedisCmdCtx ctx)
 {
     HashTable *subs;
     subscribeCallback *cb;
-    subscribeContext *sctx = ctx;
-    zval *z_tmp, z_resp;
+    subscribeContext *sctx = ctx.ptr;
+    const zval *z_tmp, *object = getThis();
+    zval z_resp = {0};
     int i;
+
+    ZEND_ASSERT(object != NULL);
 
     ALLOC_HASHTABLE(subs);
     zend_hash_init(subs, 0, NULL, ht_free_subs, 0);
@@ -526,7 +587,9 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
         }
 
         // We'll need to find the command response
-        if ((z_tmp = zend_hash_index_find(Z_ARRVAL(z_resp), 0)) == NULL) {
+        if ((z_tmp = zend_hash_index_find(Z_ARRVAL(z_resp), 0)) == NULL ||
+            Z_TYPE_P(z_tmp) != IS_STRING
+        ) {
             goto error;
         }
 
@@ -535,14 +598,16 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
             goto error;
         }
 
-        if ((z_tmp = zend_hash_index_find(Z_ARRVAL(z_resp), 1)) == NULL) {
+        if ((z_tmp = zend_hash_index_find(Z_ARRVAL(z_resp), 1)) == NULL ||
+            Z_TYPE_P(z_tmp) != IS_STRING
+        ) {
             goto error;
         }
 
         zend_hash_str_update_mem(subs, Z_STRVAL_P(z_tmp), Z_STRLEN_P(z_tmp),
                                     &sctx->cb, sizeof(sctx->cb));
 
-        zval_dtor(&z_resp);
+        zval_ptr_dtor_nogc(&z_resp);
     }
 
     if (strcasecmp(sctx->kw, "ssubscribe") == 0) {
@@ -552,8 +617,6 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
     } else {
         i = REDIS_SUBSCRIBE_IDX;
     }
-
-    efree(sctx);
 
     if (redis_sock->subs[i]) {
         zend_string *zkey;
@@ -571,9 +634,10 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
     redis_sock->subs[i] = subs;
     /* Multibulk response, {[pattern], type, channel, payload } */
     while (redis_sock->subs[i]) {
-        zval z_ret, z_args[4], *z_type, *z_chan, *z_pat = NULL, *z_data;
+        zval z_ret, z_args[4];
+        const zval *z_type, *z_chan, *z_pat = NULL, *z_data;
         int tab_idx = 1, is_pmsg = 0;
-        HashTable *ht_tab;
+        const HashTable *ht_tab;
         zend_string *zs;
 
         ZVAL_NULL(&z_resp);
@@ -596,7 +660,7 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
         ) {
             is_pmsg = *Z_STRVAL_P(z_type)=='p';
         } else {
-            zval_dtor(&z_resp);
+            zval_ptr_dtor_nogc(&z_resp);
             continue;
         }
 
@@ -623,7 +687,7 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
             goto failure;
 
         // Different args for SUBSCRIBE and PSUBSCRIBE
-        z_args[0] = *getThis();
+        z_args[0] = *object;
         if(is_pmsg) {
             z_args[1] = *z_pat;
             z_args[2] = *z_chan;
@@ -645,7 +709,7 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
 
         // If we have a return value free it
         zval_ptr_dtor(&z_ret);
-        zval_dtor(&z_resp);
+        zval_ptr_dtor_nogc(&z_resp);
     }
 
     RETVAL_TRUE;
@@ -653,21 +717,21 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
 
     // This is an error state, clean up
 error:
-    efree(sctx);
     zend_hash_destroy(subs);
     efree(subs);
 failure:
-    zval_dtor(&z_resp);
+    zval_ptr_dtor_nogc(&z_resp);
     RETVAL_FALSE;
     return FAILURE;
 }
 
 PHP_REDIS_API int redis_unsubscribe_response(INTERNAL_FUNCTION_PARAMETERS,
                                       RedisSock *redis_sock, zval *z_tab,
-                                      void *ctx)
+                                      RedisCmdCtx ctx)
 {
-    subscribeContext *sctx = ctx;
-    zval *z_chan, z_ret, z_resp;
+    subscribeContext *sctx = ctx.ptr;
+    const zval *z_chan;
+    zval z_ret, z_resp = {0};
     int i;
 
     if (strcasecmp(sctx->kw, "sunsubscribe") == 0) {
@@ -681,16 +745,16 @@ PHP_REDIS_API int redis_unsubscribe_response(INTERNAL_FUNCTION_PARAMETERS,
         sctx->argc = zend_hash_num_elements(redis_sock->subs[i]);
     }
 
-    array_init(&z_ret);
+    array_init_size(&z_ret, sctx->argc);
 
     while (sctx->argc--) {
         ZVAL_NULL(&z_resp);
         if (!redis_sock_read_multibulk_reply_zval(redis_sock, &z_resp) ||
-            (z_chan = zend_hash_index_find(Z_ARRVAL(z_resp), 1)) == NULL
+            (z_chan = zend_hash_index_find(Z_ARRVAL(z_resp), 1)) == NULL ||
+            Z_TYPE_P(z_chan) != IS_STRING
         ) {
-            efree(sctx);
-            zval_dtor(&z_resp);
-            zval_dtor(&z_ret);
+            zval_ptr_dtor_nogc(&z_resp);
+            zval_ptr_dtor_nogc(&z_ret);
             RETVAL_FALSE;
             return FAILURE;
         }
@@ -704,10 +768,8 @@ PHP_REDIS_API int redis_unsubscribe_response(INTERNAL_FUNCTION_PARAMETERS,
             add_assoc_bool_ex(&z_ret, Z_STRVAL_P(z_chan), Z_STRLEN_P(z_chan), 1);
         }
 
-        zval_dtor(&z_resp);
+        zval_ptr_dtor_nogc(&z_resp);
     }
-
-    efree(sctx);
 
     if (redis_sock->subs[i] && !zend_hash_num_elements(redis_sock->subs[i])) {
         zend_hash_destroy(redis_sock->subs[i]);
@@ -716,6 +778,7 @@ PHP_REDIS_API int redis_unsubscribe_response(INTERNAL_FUNCTION_PARAMETERS,
     }
 
     RETVAL_ZVAL(&z_ret, 0, 1);
+
     return SUCCESS;
 }
 
@@ -728,7 +791,7 @@ redis_sock_read_multibulk_reply_zval(RedisSock *redis_sock, zval *z_tab)
         ZVAL_NULL(z_tab);
         return NULL;
     }
-    array_init(z_tab);
+    redis_array_init_reply(z_tab, numElems);
     redis_mbulk_reply_loop(redis_sock, z_tab, numElems, UNSERIALIZE_ALL);
 
     return z_tab;
@@ -744,6 +807,13 @@ redis_sock_read_bulk_reply(RedisSock *redis_sock, int bytes)
     char *reply;
     ssize_t got;
 
+    if (bytes < -1 || bytes > INT_MAX - 2) {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        zend_throw_exception_ex(redis_exception_ce, 0,
+            "protocol error, invalid bulk length: %d", bytes);
+        return NULL;
+    }
+
     if (-1 == bytes || -1 == redis_check_eof(redis_sock, 1, 0)) {
         return NULL;
     }
@@ -757,7 +827,7 @@ redis_sock_read_bulk_reply(RedisSock *redis_sock, int bytes)
     /* Consume bulk string */
     while (offset < nbytes) {
         got = redis_sock_read_raw(redis_sock, reply + offset, nbytes - offset);
-        if (got < 0 || (got == 0 && php_stream_eof(redis_sock->stream)))
+        if (got <= 0)
             break;
 
         offset += got;
@@ -765,8 +835,19 @@ redis_sock_read_bulk_reply(RedisSock *redis_sock, int bytes)
 
     /* Protect against reading too few bytes */
     if (offset < nbytes) {
-        /* Error or EOF */
+        /* Error, EOF, or timeout. The rest of the payload may still arrive,
+         * so the socket can't be reused for another command. */
+        redis_sock_disconnect(redis_sock, 1, 1);
         REDIS_THROW_EXCEPTION("socket error on read socket", 0);
+        efree(reply);
+        return NULL;
+    }
+
+    /* A body that doesn't end in \r\n means the length didn't match the
+     * payload, so the bytes after it would be read as the next reply. */
+    if (reply[bytes] != '\r' || reply[bytes + 1] != '\n') {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        REDIS_THROW_EXCEPTION("protocol error, bulk reply not terminated by CRLF", 0);
         efree(reply);
         return NULL;
     }
@@ -800,7 +881,18 @@ redis_sock_read(RedisSock *redis_sock, int *buf_len)
 
             return NULL;
         case '$':
-            *buf_len = atoi(inbuf + 1);
+            {
+                char *endptr;
+                long long n;
+
+                errno = 0;
+                n = strtoll(inbuf + 1, &endptr, 10);
+                if (endptr == inbuf + 1 || errno == ERANGE || n < -1 || n > INT_MAX) {
+                    redis_sock_disconnect(redis_sock, 1, 1);
+                    return NULL;
+                }
+                *buf_len = (int)n;
+            }
             return redis_sock_read_bulk_reply(redis_sock, *buf_len);
 
         case '*':
@@ -819,6 +911,8 @@ redis_sock_read(RedisSock *redis_sock, int *buf_len)
             }
             REDIS_FALLTHROUGH;
         default:
+            /* We don't know where the next reply starts */
+            redis_sock_disconnect(redis_sock, 1, 1);
             zend_throw_exception_ex(redis_exception_ce, 0,
                 "protocol error, got '%c' as reply type byte\n",
                 inbuf[0]
@@ -828,18 +922,7 @@ redis_sock_read(RedisSock *redis_sock, int *buf_len)
     return NULL;
 }
 
-/* A simple union to store the various arg types we might handle in our
- * redis_spprintf command formatting function */
-union resparg {
-    char *str;
-    zend_string *zstr;
-    zval *zv;
-    int ival;
-    long lval;
-    double dval;
-};
-
-static zend_string *redis_hash_auth(zend_string *user, zend_string *pass) {
+static zend_string *redis_hash_auth(const zend_string *user, const zend_string *pass) {
     zend_string *algo, *hex;
     smart_str salted = {0};
     const php_hash_ops *ops;
@@ -876,7 +959,7 @@ static zend_string *redis_hash_auth(zend_string *user, zend_string *pass) {
     efree(ctx);
 
     hex = zend_string_safe_alloc(ops->digest_size, 2, 0, 0);
-    php_hash_bin2hex(ZSTR_VAL(hex), digest, ops->digest_size);
+    zend_bin2hex(ZSTR_VAL(hex), digest, ops->digest_size);
     ZSTR_VAL(hex)[2 * ops->digest_size] = 0;
 
     efree(digest);
@@ -886,7 +969,7 @@ static zend_string *redis_hash_auth(zend_string *user, zend_string *pass) {
     return hex;
 }
 
-static void append_auth_hash(smart_str *dst, zend_string *user, zend_string *pass) {
+static void append_auth_hash(smart_str *dst, const zend_string *user, const zend_string *pass) {
     zend_string *s;
 
     if ((s = redis_hash_auth(user, pass)) != NULL) {
@@ -898,7 +981,7 @@ static void append_auth_hash(smart_str *dst, zend_string *user, zend_string *pas
 
 /* A printf like function to generate our connection pool hash value. */
 PHP_REDIS_API zend_string *
-redis_pool_spprintf(RedisSock *redis_sock, char *fmt, ...) {
+redis_pool_spprintf(const RedisSock *redis_sock, const char *fmt, ...) {
     smart_str str = {0};
 
     smart_str_alloc(&str, 128, 0);
@@ -947,265 +1030,10 @@ redis_pool_spprintf(RedisSock *redis_sock, char *fmt, ...) {
     return str.s;
 }
 
-/* A printf like method to construct a Redis RESP command.  It has been extended
- * to take a few different format specifiers that are convenient to phpredis.
- *
- * s - C string followed by length as a
- * S - Pointer to a zend_string
- * k - Same as 's' but the value will be prefixed if phpredis is set up do do
- *     that and the working slot will be set if it has been passed.
- * v - A z_val which will be serialized if phpredis is configured to serialize.
- * f - A double value
- * F - Alias to 'f'
- * i - An integer
- * d - Alias to 'i'
- * l - A long
- * L - Alias to 'l'
- */
 PHP_REDIS_API int
-redis_spprintf(RedisSock *redis_sock, short *slot, char **ret, char *kw, char *fmt, ...) {
-    smart_string cmd = {0};
-    va_list ap;
-    union resparg arg;
-    char *dup;
-    int argfree;
-    size_t arglen;
-
-    va_start(ap, fmt);
-
-    /* Header */
-    redis_cmd_init_sstr(&cmd, strlen(fmt), kw, strlen(kw));
-
-    while (*fmt) {
-        switch (*fmt) {
-            case 's':
-                arg.str = va_arg(ap, char*);
-                arglen = va_arg(ap, size_t);
-                redis_cmd_append_sstr(&cmd, arg.str, arglen);
-                break;
-            case 'S':
-                arg.zstr = va_arg(ap, zend_string*);
-                redis_cmd_append_sstr(&cmd, ZSTR_VAL(arg.zstr), ZSTR_LEN(arg.zstr));
-                break;
-            case 'k':
-                arg.str = va_arg(ap, char*);
-                arglen = va_arg(ap, size_t);
-                argfree = redis_key_prefix(redis_sock, &arg.str, &arglen);
-                redis_cmd_append_sstr(&cmd, arg.str, arglen);
-                if (slot) *slot = cluster_hash_key(arg.str, arglen);
-                if (argfree) efree(arg.str);
-                break;
-            case 'v':
-                arg.zv = va_arg(ap, zval*);
-                argfree = redis_pack(redis_sock, arg.zv, &dup, &arglen);
-                redis_cmd_append_sstr(&cmd, dup, arglen);
-                if (argfree) efree(dup);
-                break;
-            case 'f':
-            case 'F':
-                arg.dval = va_arg(ap, double);
-                redis_cmd_append_sstr_dbl(&cmd, arg.dval);
-                break;
-            case 'i':
-            case 'd':
-                arg.ival = va_arg(ap, int);
-                redis_cmd_append_sstr_int(&cmd, arg.ival);
-                break;
-            case 'l':
-            case 'L':
-                arg.lval = va_arg(ap, long);
-                redis_cmd_append_sstr_long(&cmd, arg.lval);
-                break;
-        }
-
-        fmt++;
-    }
-    /* varargs cleanup */
-    va_end(ap);
-
-    /* Null terminate */
-    smart_string_0(&cmd);
-
-    /* Push command string, return length */
-    *ret = cmd.c;
-    return cmd.len;
-}
-
-/*
- * Given a smart string, number of arguments, a keyword, and the length of the keyword
- * initialize our smart string with the proper Redis header for the command to follow
- */
-int redis_cmd_init_sstr(smart_string *str, int num_args, char *keyword, int keyword_len) {
-    smart_string_appendc(str, '*');
-    smart_string_append_long(str, num_args + 1);
-    smart_string_appendl(str, _NL, sizeof(_NL) -1);
-    smart_string_appendc(str, '$');
-    smart_string_append_long(str, keyword_len);
-    smart_string_appendl(str, _NL, sizeof(_NL) - 1);
-    smart_string_appendl(str, keyword, keyword_len);
-    smart_string_appendl(str, _NL, sizeof(_NL) - 1);
-    return str->len;
-}
-
-/*
- * Append a command sequence to a smart_string
- */
-int redis_cmd_append_sstr(smart_string *str, char *append, int append_len) {
-    smart_string_appendc(str, '$');
-    smart_string_append_long(str, append_len);
-    smart_string_appendl(str, _NL, sizeof(_NL) - 1);
-    smart_string_appendl(str, append, append_len);
-    smart_string_appendl(str, _NL, sizeof(_NL) - 1);
-
-    /* Return our new length */
-    return str->len;
-}
-
-/*
- * Append an integer to a smart string command
- */
-int redis_cmd_append_sstr_int(smart_string *str, int append) {
-    return redis_cmd_append_sstr_long(str, (long) append);
-}
-
-/*
- * Append a long to a smart string command
- */
-int redis_cmd_append_sstr_long(smart_string *str, long append) {
-    return redis_cmd_append_sstr_zend_long(str, (zend_long) append);
-}
-
-/*
- * Append a zend_long to a smart string command
- */
-int redis_cmd_append_sstr_zend_long(smart_string *str, zend_long lval) {
-    char long_buf[32];
-    char *result = zend_print_long_to_buf(long_buf + sizeof(long_buf) - 1, lval);
-    int int_len = long_buf + sizeof(long_buf) - 1 - result;
-    return redis_cmd_append_sstr(str, result, int_len);
-}
-
-/*
- * Append a 64-bit integer to our command
- */
-int redis_cmd_append_sstr_i64(smart_string *str, int64_t append) {
-    char nbuf[21];
-    int len = snprintf(nbuf, sizeof(nbuf), "%" PRId64, append);
-    return redis_cmd_append_sstr(str, nbuf, len);
-}
-
-/*
- * Append a 64-bit unsigned integer to our command
- */
-int redis_cmd_append_sstr_u64(smart_string *str, uint64_t append) {
-    char nbuf[21];
-    int len = snprintf(nbuf, sizeof(nbuf), "%" PRIu64, append);
-    return redis_cmd_append_sstr(str, nbuf, len);
-}
-
-/*
- * Append a double to a smart string command
- */
-int
-redis_cmd_append_sstr_dbl(smart_string *str, double value)
+redis_bulk_double_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                           zval *z_tab, RedisCmdCtx ctx)
 {
-    char tmp[64], *p;
-    int len;
-
-    /* Convert to string */
-    len = snprintf(tmp, sizeof(tmp), "%.17g", value);
-
-    /* snprintf depends on locale, replace comma with point */
-    if ((p = strchr(tmp, ',')) != NULL) *p = '.';
-
-    // Append the string
-    return redis_cmd_append_sstr(str, tmp, len);
-}
-
-/* Append a zval to a redis command.  If redis_sock is passed as non-null we will
- * the value may be serialized, if we're configured to do that. */
-int redis_cmd_append_sstr_zval(smart_string *str, zval *z, RedisSock *redis_sock) {
-    int valfree, retval;
-    zend_string *zstr, *tmp;
-    size_t vallen;
-    char *val;
-
-    if (redis_sock != NULL) {
-        valfree = redis_pack(redis_sock, z, &val, &vallen);
-        retval = redis_cmd_append_sstr(str, val, vallen);
-        if (valfree) efree(val);
-    } else {
-        zstr = zval_get_tmp_string(z, &tmp);
-        retval = redis_cmd_append_sstr(str, ZSTR_VAL(zstr), ZSTR_LEN(zstr));
-        zend_tmp_string_release(tmp);
-    }
-
-    return retval;
-}
-
-int redis_cmd_append_sstr_zstr(smart_string *str, zend_string *zstr) {
-    return redis_cmd_append_sstr(str, ZSTR_VAL(zstr), ZSTR_LEN(zstr));
-}
-
-/* Append a string key to a redis command.  This function takes care of prefixing the key
- * for the caller and setting the slot argument if it is passed non null */
-int redis_cmd_append_sstr_key(smart_string *str, char *key, size_t len, RedisSock *redis_sock, short *slot) {
-    int valfree, retval;
-
-    valfree = redis_key_prefix(redis_sock, &key, &len);
-    if (slot) *slot = cluster_hash_key(key, len);
-    retval = redis_cmd_append_sstr(str, key, len);
-    if (valfree) efree(key);
-
-    return retval;
-}
-
-int redis_cmd_append_sstr_key_zstr(smart_string *dst, zend_string *key, RedisSock *redis_sock, short *slot) {
-    return redis_cmd_append_sstr_key(dst, ZSTR_VAL(key), ZSTR_LEN(key), redis_sock, slot);
-}
-
-int redis_cmd_append_sstr_key_zval(smart_string *dst, zval *zv, RedisSock *redis_sock, short *slot) {
-    zend_string *key, *tmp;
-    int res;
-
-    key = zval_get_tmp_string(zv, &tmp);
-    res = redis_cmd_append_sstr_key(dst, ZSTR_VAL(key), ZSTR_LEN(key), redis_sock, slot);
-    zend_tmp_string_release(tmp);
-
-    return res;
-}
-
-int redis_cmd_append_sstr_key_long(smart_string *dst, zend_long lval, RedisSock *redis_sock, short *slot) {
-    char buf[64];
-    size_t len;
-    int res;
-
-    len = snprintf(buf, sizeof(buf), ZEND_LONG_FMT, lval);
-    res = redis_cmd_append_sstr_key(dst, buf, len, redis_sock, slot);
-
-    return res;
-}
-
-/* Append an array key to a redis smart string command.  This function
- * handles the boilerplate conditionals around string or integer keys */
-int redis_cmd_append_sstr_arrkey(smart_string *cmd, zend_string *kstr, zend_ulong idx)
-{
-    char *arg, kbuf[128];
-    int len;
-
-    if (kstr) {
-        len = ZSTR_LEN(kstr);
-        arg = ZSTR_VAL(kstr);
-    } else {
-        len = snprintf(kbuf, sizeof(kbuf), "%ld", (long)idx);
-        arg = (char*)kbuf;
-    }
-
-    return redis_cmd_append_sstr(cmd, arg, len);
-}
-
-PHP_REDIS_API int
-redis_bulk_double_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
 
     char *response;
     int response_len;
@@ -1218,7 +1046,7 @@ redis_bulk_double_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, 
 
     ret = atof(response);
     efree(response);
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_DOUBLE(ret);
     } else {
         add_next_index_double(z_tab, ret);
@@ -1227,7 +1055,10 @@ redis_bulk_double_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, 
     return SUCCESS;
 }
 
-PHP_REDIS_API int redis_type_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
+PHP_REDIS_API int
+redis_type_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                    zval *z_tab, RedisCmdCtx ctx)
+{
     char *response;
     int response_len;
     long l;
@@ -1256,7 +1087,7 @@ PHP_REDIS_API int redis_type_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *r
     }
 
     efree(response);
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_LONG(l);
     } else {
         add_next_index_long(z_tab, l);
@@ -1266,44 +1097,56 @@ PHP_REDIS_API int redis_type_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *r
 }
 
 PHP_REDIS_API int
-redis_config_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
-    FailableResultCallback cb = ctx;
+redis_config_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
+{
+    FailableResultCallback cb;
 
-    ZEND_ASSERT(cb == redis_boolean_response || cb == redis_mbulk_reply_zipped_raw);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_BOOL || ctx.mode == REDIS_CTX_ZIPPED_RAW);
+
+    cb = ctx.mode == REDIS_CTX_BOOL ? redis_boolean_response :
+                                      redis_mbulk_reply_zipped_raw;
 
     return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, ctx);
 }
 
 PHP_REDIS_API int
-redis_zrange_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
+redis_zrange_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
+{
     FailableResultCallback cb;
 
     /* Whether or not we have WITHSCORES */
-    ZEND_ASSERT(ctx == NULL || ctx == PHPREDIS_CTX_PTR);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_WITHSCORES);
 
-    cb = ctx ? redis_mbulk_reply_zipped_keys_dbl : redis_sock_read_multibulk_reply;
+    cb = ctx.mode == REDIS_CTX_WITHSCORES ? redis_mbulk_reply_zipped_keys_dbl :
+                                         redis_sock_read_multibulk_reply;
 
     return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, ctx);
 }
 
 PHP_REDIS_API int
 redis_randmember_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                          zval *z_tab, void *ctx)
+                          zval *z_tab, RedisCmdCtx ctx)
 {
     FailableResultCallback cb;
 
     /* Whether or not we have a COUNT argument */
-    ZEND_ASSERT(ctx == NULL || ctx == PHPREDIS_CTX_PTR);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_COUNT);
 
-    cb = ctx ? redis_sock_read_multibulk_reply : redis_string_response;
+    cb = ctx.mode == REDIS_CTX_COUNT ? redis_sock_read_multibulk_reply :
+                                       redis_string_response;
 
     return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, ctx);
 }
 
-PHP_REDIS_API int redis_info_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
+PHP_REDIS_API int
+redis_info_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                    zval *z_tab, RedisCmdCtx ctx)
+{
     char *response;
     int response_len;
-    zval z_ret;
+    zval z_ret = {0};
 
     /* Read bulk response */
     if ((response = redis_sock_read(redis_sock, &response_len)) == NULL) {
@@ -1323,17 +1166,27 @@ PHP_REDIS_API int redis_info_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *r
     return SUCCESS;
 }
 
+/* Count occurrences of a byte in a NUL-terminated string, used to size a
+ * result array before tokenizing the string into it. */
+static uint32_t redis_count_char(const char *s, char c)
+{
+    uint32_t n = 0;
+    for (; (s = strchr(s, c)) != NULL; s++) n++;
+    return n;
+}
+
 PHP_REDIS_API void
 redis_parse_info_response(char *response, zval *z_ret)
 {
     char *p1, *s1 = NULL;
+    const uint32_t nlines = redis_count_char(response, '\n');
 
     ZVAL_FALSE(z_ret);
     if ((p1 = php_strtok_r(response, _NL, &s1)) != NULL) {
-        array_init(z_ret);
+        array_init_size(z_ret, nlines + 1);
         do {
             if (*p1 == '#') continue;
-            char *p;
+            const char *p;
             zend_uchar type;
             zend_long lval;
             double dval;
@@ -1344,8 +1197,11 @@ redis_parse_info_response(char *response, zval *z_ret)
                     add_assoc_long_ex(z_ret, p1, p - p1, lval);
                     break;
                 case IS_DOUBLE:
-                    add_assoc_double_ex(z_ret, p1, p - p1, dval);
-                    break;
+                    if (dval < HUGE_VAL) {
+                        add_assoc_double_ex(z_ret, p1, p - p1, dval);
+                        break;
+                    }
+                    // fall through
                 default:
                     add_assoc_string_ex(z_ret, p1, p - p1, p + 1);
                 }
@@ -1360,12 +1216,13 @@ static void
 redis_parse_client_info(char *info, zval *z_ret)
 {
     char *p1, *s1 = NULL;
+    const uint32_t nfields = redis_count_char(info, ' ');
 
     ZVAL_FALSE(z_ret);
     if ((p1 = php_strtok_r(info, " ", &s1)) != NULL) {
-        array_init(z_ret);
+        array_init_size(z_ret, nfields + 1);
         do {
-            char *p;
+            const char *p;
             zend_uchar type;
             zend_long lval;
             double dval;
@@ -1388,12 +1245,13 @@ redis_parse_client_info(char *info, zval *z_ret)
     }
 }
 
-static int
-redis_client_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+int
+redis_client_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                        zval *z_tab, RedisCmdCtx ctx)
 {
     char *resp;
     int resp_len;
-    zval z_ret;
+    zval z_ret = {0};
 
     /* Make sure we can read the bulk response from Redis */
     if ((resp = redis_sock_read(redis_sock, &resp_len)) == NULL) {
@@ -1418,10 +1276,12 @@ redis_client_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zva
  * to handle.
  */
 PHP_REDIS_API int
-redis_client_list_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
+redis_client_list_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                        zval *z_tab, RedisCmdCtx ctx)
+{
     char *resp;
     int resp_len;
-    zval z_ret;
+    zval z_ret = {0};
 
     /* Make sure we can read the bulk response from Redis */
     if ((resp = redis_sock_read(redis_sock, &resp_len)) == NULL) {
@@ -1431,7 +1291,7 @@ redis_client_list_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zva
         /* Parse it out */
         redis_parse_client_list_response(resp, &z_ret);
     } else {
-        array_init(&z_ret);
+        ZVAL_EMPTY_ARRAY(&z_ret);
     }
 
     /* Free our response */
@@ -1447,10 +1307,11 @@ PHP_REDIS_API void
 redis_parse_client_list_response(char *response, zval *z_ret)
 {
     char *p, *s = NULL;
+    const uint32_t nlines = redis_count_char(response, '\n');
 
     ZVAL_FALSE(z_ret);
     if ((p = php_strtok_r(response, _NL, &s)) != NULL) {
-        array_init(z_ret);
+        array_init_size(z_ret, nlines + 1);
         do {
             zval z_sub;
             redis_parse_client_info(p, &z_sub);
@@ -1460,106 +1321,154 @@ redis_parse_client_list_response(char *response, zval *z_ret)
 }
 
 PHP_REDIS_API int
-redis_zadd_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_zadd_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                    zval *z_tab, RedisCmdCtx ctx)
 {
     FailableResultCallback cb;
 
-    ZEND_ASSERT(ctx == NULL || ctx == PHPREDIS_CTX_PTR);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_INCR);
 
-    cb = ctx ? redis_bulk_double_response : redis_long_response;
+    cb = ctx.mode == REDIS_CTX_INCR ? redis_bulk_double_response : redis_long_response;
 
-    return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+    return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, redis_empty_ctx);
+}
+
+/* INCREX replies with [new, applied], as doubles when called with BYFLOAT */
+PHP_REDIS_API int
+redis_increx_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
+{
+    FailableResultCallback cb;
+
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_INCR);
+
+    cb = ctx.mode == REDIS_CTX_INCR ? redis_mbulk_reply_double : redis_read_variant_reply;
+
+    return cb(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, redis_empty_ctx);
 }
 
 PHP_REDIS_API int
-redis_zrandmember_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_zrandmember_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                           zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_STRING:
+            return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_COUNT:
+            return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_WITHSCORES:
+            return redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                     redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
 PHP_REDIS_API int
-redis_zdiff_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_zdiff_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                     zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+    if (ctx.mode == REDIS_CTX_DEFAULT) {
+        return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                     z_tab, redis_empty_ctx);
+    } else if (ctx.mode == REDIS_CTX_WITHSCORES) {
+        return redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                 redis_sock, z_tab, redis_empty_ctx);
     } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+        ZEND_UNREACHABLE();
     }
 }
 
 PHP_REDIS_API int
-redis_set_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_set_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                   zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+    if (ctx.mode == REDIS_CTX_DEFAULT) {
+        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                      redis_sock, z_tab, redis_empty_ctx);
+    } else if (ctx.mode == REDIS_CTX_STRING) {
+        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                     redis_sock, z_tab, redis_empty_ctx);
     } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+        ZEND_UNREACHABLE();
     }
 }
 
 PHP_REDIS_API int
-redis_hrandfield_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_hrandfield_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                          zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_mbulk_reply_zipped_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_STRING:
+            return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_COUNT:
+            return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_WITHVALUES:
+            return redis_mbulk_reply_zipped_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
 PHP_REDIS_API int
-redis_pop_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_pop_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                   zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_sock_read_multibulk_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+    if (ctx.mode == REDIS_CTX_DEFAULT) {
+        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                     redis_sock, z_tab, redis_empty_ctx);
+    } else if (ctx.mode == REDIS_CTX_COUNT) {
+        return redis_sock_read_multibulk_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                               redis_sock, z_tab, redis_empty_ctx);
     } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+        ZEND_UNREACHABLE();
     }
 }
 
 PHP_REDIS_API int
-redis_object_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
-    ZEND_ASSERT(ctx == PHPREDIS_CTX_PTR || ctx == PHPREDIS_CTX_PTR + 1);
+redis_object_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
+{
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_LONG || ctx.mode == REDIS_CTX_STRING);
 
-    if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+    if (ctx.mode == REDIS_CTX_LONG) {
+        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                   z_tab, redis_empty_ctx);
     } else {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
+        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                     redis_sock, z_tab, redis_empty_ctx);
+    }
+}
+
+PHP_REDIS_API int
+redis_himport_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                       zval *z_tab, RedisCmdCtx ctx)
+{
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_LONG);
+
+    if (ctx.mode == REDIS_CTX_LONG) {
+        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                   z_tab, redis_empty_ctx);
+    } else {
+        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                      redis_sock, z_tab, redis_empty_ctx);
     }
 }
 
 PHP_REDIS_API int
 redis_read_lpos_response(zval *zdst, RedisSock *redis_sock, char reply_type,
-                         long long elements, void *ctx)
+                         long long elements, RedisCmdCtx ctx)
 {
     char inbuf[4096];
     size_t len;
     int i;
 
-    if (ctx == NULL) {
+    if (ctx.mode == REDIS_CTX_DEFAULT) {
         if (reply_type != TYPE_INT && reply_type != TYPE_BULK)
             return FAILURE;
 
@@ -1568,22 +1477,21 @@ redis_read_lpos_response(zval *zdst, RedisSock *redis_sock, char reply_type,
         } else {
             REDIS_ZVAL_NULL(redis_sock, zdst);
         }
-    } else if (ctx == PHPREDIS_CTX_PTR) {
+    } else if (ctx.mode == REDIS_CTX_COUNT) {
         if (reply_type != TYPE_MULTIBULK)
             return FAILURE;
 
-        array_init(zdst);
+        redis_array_init_reply(zdst, elements);
 
         for (i = 0;  i < elements; ++i) {
             if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf), &len) < 0) {
-                zval_dtor(zdst);
+                zval_ptr_dtor_nogc(zdst);
                 return FAILURE;
             }
             add_next_index_long(zdst, atol(inbuf + 1));
         }
     } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+        ZEND_UNREACHABLE();
     }
 
     return SUCCESS;
@@ -1591,7 +1499,8 @@ redis_read_lpos_response(zval *zdst, RedisSock *redis_sock, char reply_type,
 
 
 PHP_REDIS_API int
-redis_lpos_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_lpos_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                    zval *z_tab, RedisCmdCtx ctx)
 {
     char inbuf[1024] = {0};
     int res = SUCCESS;
@@ -1612,19 +1521,20 @@ redis_lpos_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z
 }
 
 PHP_REDIS_API int
-redis_select_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab,
-                      void *ctx)
+redis_select_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
 {
-    if (redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL) < 0)
+    if (redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                               z_tab, redis_empty_ctx) < 0)
         return FAILURE;
 
-    redis_sock->dbNumber = (long)(uintptr_t)ctx;
+    redis_sock->dbNumber = (long)(uintptr_t)ctx.ptr;
     return SUCCESS;
 }
 
 PHP_REDIS_API int
 redis_boolean_response_impl(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                            zval *z_tab, void *ctx,
+                            zval *z_tab, RedisCmdCtx ctx,
                             SuccessCallback success_callback)
 {
 
@@ -1640,7 +1550,7 @@ redis_boolean_response_impl(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     if (ret && success_callback != NULL) {
         success_callback(redis_sock);
     }
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_BOOL(ret);
     } else {
         add_next_index_bool(z_tab, ret);
@@ -1650,30 +1560,32 @@ redis_boolean_response_impl(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 }
 
 PHP_REDIS_API int redis_boolean_response(INTERNAL_FUNCTION_PARAMETERS,
-                                   RedisSock *redis_sock, zval *z_tab,
-                                   void *ctx)
+                                         RedisSock *redis_sock, zval *z_tab,
+                                         RedisCmdCtx ctx)
 {
     return redis_boolean_response_impl(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-                                       z_tab, ctx, NULL);
+                                       z_tab, redis_empty_ctx, NULL);
 }
 
 PHP_REDIS_API int redis_long_response(INTERNAL_FUNCTION_PARAMETERS,
                                       RedisSock *redis_sock, zval * z_tab,
-                                      void *ctx)
+                                      RedisCmdCtx ctx)
 {
 
     char *response;
     int response_len;
 
-    if ((response = redis_sock_read(redis_sock, &response_len)) == NULL || *response != TYPE_INT) {
+    if ((response = redis_sock_read(redis_sock, &response_len)) == NULL ||
+        *response != TYPE_INT)
+    {
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         if (response) efree(response);
         return FAILURE;
     }
 
-    int64_t ret = phpredis_atoi64(response + 1);
+    const int64_t ret = phpredis_atoi64(response + 1);
 
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         if (ret > LONG_MAX) { /* overflow */
             RETVAL_STRINGL(response + 1, response_len - 1);
         } else {
@@ -1694,97 +1606,89 @@ PHP_REDIS_API int redis_long_response(INTERNAL_FUNCTION_PARAMETERS,
 /* Helper method to convert [key, value, key, value] into [key => value,
  * key => value] when returning data to the caller.  Depending on our decode
  * flag we'll convert the value data types */
-static void array_zip_values_and_scores(RedisSock *redis_sock, zval *z_tab,
+static void array_zip_values_and_scores(const RedisSock *redis_sock, zval *z_tab,
                                         int decode)
 {
 
-    zval z_ret, z_sub;
-    HashTable *keytable = Z_ARRVAL_P(z_tab);
+    zval z_ret, zele, *zv, *zkey = NULL;
+    zend_string *key, *aux, *val;
+    HashTable *ht;
 
-    array_init_size(&z_ret, zend_hash_num_elements(keytable) / 2);
+    ht = Z_ARRVAL_P(z_tab);
 
-    for(zend_hash_internal_pointer_reset(keytable);
-        zend_hash_has_more_elements(keytable) == SUCCESS;
-        zend_hash_move_forward(keytable)) {
+    array_init_size(&z_ret, zend_hash_num_elements(ht) / 2);
 
-        zval *z_key_p, *z_value_p;
-
-        if ((z_key_p = zend_hash_get_current_data(keytable)) == NULL) {
-            continue;   /* this should never happen, according to the PHP people. */
+    ZEND_HASH_FOREACH_VAL(ht, zv) {
+        if (zkey == NULL) {
+            zkey = zv;
+            continue;
         }
 
-        /* get current value, a key */
-        zend_string *hkey = Z_STR_P(z_key_p);
+        if (decode == SCORE_DECODE_INT || decode == SCORE_DECODE_DOUBLE) {
+            val = zval_get_tmp_string(zv, &aux);
 
-        /* move forward */
-        zend_hash_move_forward(keytable);
+            if (decode == SCORE_DECODE_INT && ZSTR_LEN(val) > 0) {
+                ZVAL_LONG(&zele, atoi(ZSTR_VAL(val)));
+            } else if (decode == SCORE_DECODE_DOUBLE) {
+                ZVAL_DOUBLE(&zele, atof(ZSTR_VAL(val)));
+            } else {
+                ZVAL_ZVAL(&zele, zv, 1, 0);
+            }
 
-        /* fetch again */
-        if ((z_value_p = zend_hash_get_current_data(keytable)) == NULL) {
-            continue;   /* this should never happen, according to the PHP people. */
-        }
-
-        /* get current value, a hash value now. */
-        char *hval = Z_STRVAL_P(z_value_p);
-
-        /* Decode the score depending on flag */
-        if (decode == SCORE_DECODE_INT && Z_STRLEN_P(z_value_p) > 0) {
-            ZVAL_LONG(&z_sub, atoi(hval+1));
-        } else if (decode == SCORE_DECODE_DOUBLE) {
-            ZVAL_DOUBLE(&z_sub, atof(hval));
+            zend_tmp_string_release(aux);
         } else {
-            ZVAL_ZVAL(&z_sub, z_value_p, 1, 0);
+            ZVAL_ZVAL(&zele, zv, 1, 0);
         }
-        zend_symtable_update(Z_ARRVAL_P(&z_ret), hkey, &z_sub);
-    }
 
-    /* replace */
-    zval_dtor(z_tab);
+        key = zval_get_tmp_string(zkey, &aux);
+        zend_symtable_update(Z_ARRVAL_P(&z_ret), key, &zele);
+        zend_tmp_string_release(aux);
+
+        zkey = NULL;
+    } ZEND_HASH_FOREACH_END();
+
+    /* Replace */
+    zval_ptr_dtor_nogc(z_tab);
     ZVAL_ZVAL(z_tab, &z_ret, 0, 0);
 }
 
-static int
-array_zip_values_recursive(zval *z_tab)
-{
-    zend_string *zkey;
+static int array_zip_values_recursive(zval *z_tab) {
+    zend_string *zkey = NULL;
     zval z_ret, z_sub, *zv;
 
-    array_init(&z_ret);
-    for (zend_hash_internal_pointer_reset(Z_ARRVAL_P(z_tab));
-         zend_hash_has_more_elements(Z_ARRVAL_P(z_tab)) == SUCCESS;
-         zend_hash_move_forward(Z_ARRVAL_P(z_tab))
-    ) {
-        if ((zv = zend_hash_get_current_data(Z_ARRVAL_P(z_tab))) == NULL) {
-            zval_dtor(&z_ret);
-            return FAILURE;
-        }
-        if (Z_TYPE_P(zv) == IS_STRING) {
-            zkey = zval_get_string(zv);
-            zend_hash_move_forward(Z_ARRVAL_P(z_tab));
-            if ((zv = zend_hash_get_current_data(Z_ARRVAL_P(z_tab))) == NULL) {
-                zend_string_release(zkey);
-                zval_dtor(&z_ret);
-                return FAILURE;
-            }
+    array_init_size(&z_ret, zend_hash_num_elements(Z_ARRVAL_P(z_tab)));
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(z_tab), zv) {
+        if (zkey != NULL) {
             if (Z_TYPE_P(zv) == IS_ARRAY && array_zip_values_recursive(zv) != SUCCESS) {
                 zend_string_release(zkey);
-                zval_dtor(&z_ret);
+                zval_ptr_dtor_nogc(&z_ret);
                 return FAILURE;
             }
             ZVAL_ZVAL(&z_sub, zv, 1, 0);
             add_assoc_zval_ex(&z_ret, ZSTR_VAL(zkey), ZSTR_LEN(zkey), &z_sub);
             zend_string_release(zkey);
+            zkey = NULL;
+        } else if (Z_TYPE_P(zv) == IS_STRING) {
+            zkey = zval_get_string(zv);
         } else {
             if (Z_TYPE_P(zv) == IS_ARRAY && array_zip_values_recursive(zv) != SUCCESS) {
-                zval_dtor(&z_ret);
+                zval_ptr_dtor_nogc(&z_ret);
                 return FAILURE;
             }
             ZVAL_ZVAL(&z_sub, zv, 1, 0);
             add_next_index_zval(&z_ret, &z_sub);
         }
+    } ZEND_HASH_FOREACH_END();
+
+    if (zkey != NULL) {
+        zend_string_release(zkey);
+        zval_ptr_dtor_nogc(&z_ret);
+        return FAILURE;
     }
-    zval_dtor(z_tab);
+
+    zval_ptr_dtor_nogc(z_tab);
     ZVAL_ZVAL(z_tab, &z_ret, 0, 0);
+
     return SUCCESS;
 }
 
@@ -1803,7 +1707,7 @@ redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     if (numElems < 1) {
         ZVAL_EMPTY_ARRAY(&z_multi_result);
     } else {
-        array_init_size(&z_multi_result, numElems); /* pre-allocate array for multi's results. */
+        redis_array_init_reply(&z_multi_result, numElems); /* pre-allocate array for multi's results. */
 
         /* Grab our key, value, key, value array */
         redis_mbulk_reply_loop(redis_sock, &z_multi_result, numElems, unserialize);
@@ -1817,36 +1721,102 @@ redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     return 0;
 }
 
-static int
-geosearch_cast(zval *zv)
+static int geosearch_cast_double(zval *zv)
 {
-    if (Z_TYPE_P(zv) == IS_ARRAY) {
-        zend_hash_apply(Z_ARRVAL_P(zv), geosearch_cast);
-    } else if (Z_TYPE_P(zv) == IS_STRING) {
-        convert_to_double(zv);
+    if (Z_TYPE_P(zv) == IS_ARRAY)
+        return FAILURE;
+
+    convert_to_double(zv);
+
+    return SUCCESS;
+}
+
+static int
+geosearch_cast(zval *zv, uintptr_t options)
+{
+    zval *zcoord, *zsub;
+    HashTable *ht;
+    zend_long hash;
+    zend_ulong idx = 1;
+    uint32_t expected = 1;
+
+    expected += (options & REDIS_GEOSEARCH_WITHDIST) != 0;
+    expected += (options & REDIS_GEOSEARCH_WITHHASH) != 0;
+    expected += (options & REDIS_GEOSEARCH_WITHCOORD) != 0;
+
+    if (Z_TYPE_P(zv) != IS_ARRAY ||
+        zend_hash_num_elements(Z_ARRVAL_P(zv)) != expected)
+    {
+        return FAILURE;
     }
+
+    ht = Z_ARRVAL_P(zv);
+    zsub = zend_hash_index_find(ht, 0);
+    if (zsub == NULL || Z_TYPE_P(zsub) == IS_ARRAY)
+        return FAILURE;
+
+    if (options & REDIS_GEOSEARCH_WITHDIST) {
+        zsub = zend_hash_index_find(ht, idx++);
+        if (zsub == NULL || geosearch_cast_double(zsub) == FAILURE)
+            return FAILURE;
+    }
+
+    if (options & REDIS_GEOSEARCH_WITHHASH) {
+        zsub = zend_hash_index_find(ht, idx++);
+        if (zsub == NULL)
+            return FAILURE;
+
+        if (Z_TYPE_P(zsub) == IS_STRING) {
+            if (is_numeric_string(Z_STRVAL_P(zsub), Z_STRLEN_P(zsub),
+                                  &hash, NULL, 0) != IS_LONG)
+            {
+                return FAILURE;
+            }
+            zval_ptr_dtor_nogc(zsub);
+            ZVAL_LONG(zsub, hash);
+        } else if (Z_TYPE_P(zsub) != IS_LONG) {
+            return FAILURE;
+        }
+    }
+
+    if (options & REDIS_GEOSEARCH_WITHCOORD) {
+        zsub = zend_hash_index_find(ht, idx);
+        if (zsub == NULL || Z_TYPE_P(zsub) != IS_ARRAY ||
+            zend_hash_num_elements(Z_ARRVAL_P(zsub)) != 2)
+        {
+            return FAILURE;
+        }
+
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(zsub), zcoord) {
+            if (geosearch_cast_double(zcoord) == FAILURE)
+                return FAILURE;
+        } ZEND_HASH_FOREACH_END();
+    }
+
     return SUCCESS;
 }
 
 PHP_REDIS_API int
 redis_read_mpop_response(RedisSock *redis_sock, zval *zdst, int elements,
-                         void *ctx)
+                         RedisCmdCtx ctx)
 {
     int subele, keylen;
     zval zele = {0};
     char *key;
 
-    ZEND_ASSERT(ctx == NULL || ctx == PHPREDIS_CTX_PTR);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_WITHSCORES);
 
     if (elements < 0) {
         REDIS_ZVAL_NULL(redis_sock, zdst);
         return SUCCESS;
     }
 
-    /* Invariant:  We should have two elements */
-    ZEND_ASSERT(elements == 2);
+    if (UNEXPECTED(elements != 2)) {
+        php_error_docref(NULL, E_WARNING, "Expected 2 elements in response, got %d", elements);
+        return FAILURE;
+    }
 
-    array_init(zdst);
+    array_init_size(zdst, 2);
 
     /* Key name and number of entries */
     if ((key = redis_sock_read(redis_sock, &keylen)) == NULL ||
@@ -1859,13 +1829,13 @@ redis_read_mpop_response(RedisSock *redis_sock, zval *zdst, int elements,
     add_next_index_stringl(zdst, key, keylen);
     efree(key);
 
-    array_init_size(&zele, elements);
+    redis_array_init_reply(&zele, elements);
 
-    if (ctx == PHPREDIS_CTX_PTR) {
+    if (ctx.mode == REDIS_CTX_WITHSCORES) {
         int i;
         for (i = 0; i < elements; i++) {
             if (read_mbulk_header(redis_sock, &subele) < 0 || subele != 2) {
-                zval_dtor(&zele);
+                zval_ptr_dtor_nogc(&zele);
                 goto fail;
             }
             redis_mbulk_reply_loop(redis_sock, &zele, subele, UNSERIALIZE_KEYS);
@@ -1881,7 +1851,7 @@ redis_read_mpop_response(RedisSock *redis_sock, zval *zdst, int elements,
     return SUCCESS;
 
 fail:
-    zval_dtor(zdst);
+    zval_ptr_dtor_nogc(zdst);
     ZVAL_FALSE(zdst);
 
     return FAILURE;
@@ -1889,7 +1859,7 @@ fail:
 
 PHP_REDIS_API int
 redis_mpop_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                    zval *z_tab, void *ctx)
+                    zval *z_tab, RedisCmdCtx ctx)
 {
     int elements, res = SUCCESS;
     zval zret = {0};
@@ -1906,24 +1876,9 @@ redis_mpop_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     return res;
 }
 
-#if PHP_VERSION_ID < 80200
-static HashTable *zend_array_to_list(HashTable *arr) {
-    zval zret = {0}, *zv;
-
-    array_init_size(&zret, zend_hash_num_elements(arr));
-
-    ZEND_HASH_FOREACH_VAL(arr, zv) {
-        Z_TRY_ADDREF_P(zv);
-        add_next_index_zval(&zret, zv);
-    } ZEND_HASH_FOREACH_END();
-
-    return Z_ARRVAL(zret);
-}
-#endif
-
 PHP_REDIS_API int
 redis_read_geosearch_response(zval *zdst, RedisSock *redis_sock,
-                              long long elements, int with_aux_data)
+                              long long elements, uintptr_t options)
 {
     zval z_multi_result, z_sub, *z_ele, *zv;
     zend_string *zkey;
@@ -1934,25 +1889,28 @@ redis_read_geosearch_response(zval *zdst, RedisSock *redis_sock,
         return SUCCESS;
     }
 
-    array_init(zdst);
+    redis_array_init_reply(zdst, elements);
 
-    if (with_aux_data == 0) {
+    if (options == 0) {
         redis_mbulk_reply_loop(redis_sock, zdst, elements, UNSERIALIZE_NONE);
     } else {
-        array_init(&z_multi_result);
+        redis_array_init_reply(&z_multi_result, elements);
 
-        redis_read_multibulk_recursive(redis_sock, elements, 0, &z_multi_result);
+        if (redis_read_multibulk_recursive(redis_sock, elements, 0,
+                                           &z_multi_result) == FAILURE)
+        {
+            goto fail;
+        }
 
         ZEND_HASH_FOREACH_VAL(Z_ARRVAL(z_multi_result), z_ele) {
+            if (geosearch_cast(z_ele, options) == FAILURE)
+                goto fail;
+
             // The first item in the sub-array is always the name of the returned item
             zv = zend_hash_index_find(Z_ARRVAL_P(z_ele), 0);
             zkey = zval_get_string(zv);
 
             zend_hash_index_del(Z_ARRVAL_P(z_ele), 0);
-
-            // The other information is returned in the following order as successive
-            // elements of the sub-array: distance, geohash, coordinates
-            zend_hash_apply(Z_ARRVAL_P(z_ele), geosearch_cast);
 
             // Reindex elements so they start at zero */
             ZVAL_ARR(&z_sub, zend_array_to_list(Z_ARRVAL_P(z_ele)));
@@ -1962,21 +1920,27 @@ redis_read_geosearch_response(zval *zdst, RedisSock *redis_sock,
         } ZEND_HASH_FOREACH_END();
 
         // Cleanup
-        zval_dtor(&z_multi_result);
+        zval_ptr_dtor_nogc(&z_multi_result);
     }
 
     return SUCCESS;
+
+fail:
+    zval_ptr_dtor_nogc(&z_multi_result);
+    zval_ptr_dtor_nogc(zdst);
+    return FAILURE;
 }
 
 PHP_REDIS_API int
 redis_geosearch_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                         zval *z_tab, void *ctx)
+                         zval *z_tab, RedisCmdCtx ctx)
 {
     zval zret = {0};
     int elements;
 
     if (read_mbulk_header(redis_sock, &elements) < 0 ||
-        redis_read_geosearch_response(&zret, redis_sock, elements, ctx != NULL) < 0)
+        redis_read_geosearch_response(&zret, redis_sock, elements,
+                                      (uintptr_t)ctx.ptr) < 0)
     {
         ZVAL_FALSE(&zret);
     }
@@ -1986,8 +1950,9 @@ redis_geosearch_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     return SUCCESS;
 }
 
-static int
-redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+int redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAMETERS,
+                                    RedisSock *redis_sock, zval *z_tab,
+                                    RedisCmdCtx ctx)
 {
     int numElems;
     zval z_ret;
@@ -1997,7 +1962,7 @@ redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_s
         return FAILURE;
     }
 
-    array_init(&z_ret);
+    redis_array_init_reply(&z_ret, numElems);
     redis_read_multibulk_recursive(redis_sock, numElems, 0, &z_ret);
     array_zip_values_and_scores(redis_sock, &z_ret, 0);
 
@@ -2007,29 +1972,36 @@ redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_s
 }
 
 PHP_REDIS_API int
-redis_client_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_client_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_client_info_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_client_list_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 2) {
-        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 3) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 4) {
-        return redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_CLIENT_INFO:
+            return redis_client_info_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                           redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_CLIENT_LIST:
+            return redis_client_list_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                           redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_BOOL:
+            return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                          redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_LONG:
+            return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                       redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_STRING:
+            return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_CLIENT_TRACKINGINFO:
+            return redis_client_trackinginfo_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                   redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
 static int
-redis_hello_response(INTERNAL_FUNCTION_PARAMETERS,
-                     RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_hello_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                     zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_ret, *zv;
     int numElems;
@@ -2037,12 +2009,12 @@ redis_hello_response(INTERNAL_FUNCTION_PARAMETERS,
     if (read_mbulk_header(redis_sock, &numElems) < 0)
         goto fail;
 
-    array_init(&z_ret);
+    redis_array_init_reply(&z_ret, numElems);
 
     if (redis_read_multibulk_recursive(redis_sock, numElems, 0, &z_ret) != SUCCESS ||
         array_zip_values_recursive(&z_ret) != SUCCESS)
     {
-        zval_dtor(&z_ret);
+        zval_ptr_dtor_nogc(&z_ret);
         goto fail;
     }
 
@@ -2050,7 +2022,7 @@ redis_hello_response(INTERNAL_FUNCTION_PARAMETERS,
         zend_string_release(redis_sock->hello.server);
     }
 
-    if ((zv = zend_hash_str_find(Z_ARRVAL(z_ret), ZEND_STRL("dragonfly_version")))) {
+    if (zend_hash_str_exists(Z_ARRVAL(z_ret), ZEND_STRL("dragonfly_version"))) {
         redis_sock->hello.server = zend_string_init(ZEND_STRL("dragonfly"), 0);
     } else {
         zv = zend_hash_str_find(Z_ARRVAL(z_ret), ZEND_STRL("server"));
@@ -2063,18 +2035,17 @@ redis_hello_response(INTERNAL_FUNCTION_PARAMETERS,
     zv = zend_hash_str_find(Z_ARRVAL(z_ret), ZEND_STRL("version"));
     redis_sock->hello.version = zv ? zval_get_string(zv) : ZSTR_EMPTY_ALLOC();
 
-    zval_dtor(&z_ret);
+    zval_ptr_dtor_nogc(&z_ret);
 
-    if (ctx == PHPREDIS_CTX_PTR) {
+    if (ctx.mode == REDIS_CTX_HELLO_SERVER) {
         ZVAL_STR_COPY(&z_ret, redis_sock->hello.server);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
+    } else if (ctx.mode == REDIS_CTX_HELLO_VERSION) {
         ZVAL_STR_COPY(&z_ret, redis_sock->hello.version);
     } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+        ZEND_UNREACHABLE();
     }
 
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_ZVAL(&z_ret, 0, 1);
     } else {
         add_next_index_zval(z_tab, &z_ret);
@@ -2083,7 +2054,7 @@ redis_hello_response(INTERNAL_FUNCTION_PARAMETERS,
     return SUCCESS;
 
 fail:
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_FALSE;
     } else {
         add_next_index_bool(z_tab, 0);
@@ -2093,23 +2064,29 @@ fail:
 
 
 PHP_REDIS_API int
-redis_hello_server_response(INTERNAL_FUNCTION_PARAMETERS,
-                            RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_hello_server_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                            zval *z_tab, RedisCmdCtx ctx)
 {
+    static const RedisCmdCtx hello_ctx = { .mode = REDIS_CTX_HELLO_SERVER };
+
     return redis_hello_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-                                z_tab, PHPREDIS_CTX_PTR);
+                                z_tab, hello_ctx);
 }
 
 PHP_REDIS_API int
 redis_hello_version_response(INTERNAL_FUNCTION_PARAMETERS,
-                             RedisSock *redis_sock, zval *z_tab, void *ctx)
+                             RedisSock *redis_sock, zval *z_tab,
+                             RedisCmdCtx ctx)
 {
+    static const RedisCmdCtx hello_ctx = { .mode = REDIS_CTX_HELLO_VERSION };
+
     return redis_hello_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-                                z_tab, PHPREDIS_CTX_PTR + 1);
+                                z_tab, hello_ctx);
 }
 
-static int
-redis_function_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+int
+redis_function_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                     zval *z_tab, RedisCmdCtx ctx)
 {
     int numElems;
     zval z_ret;
@@ -2119,7 +2096,7 @@ redis_function_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *
         return FAILURE;
     }
 
-    array_init(&z_ret);
+    redis_array_init_reply(&z_ret, numElems);
     redis_read_multibulk_recursive(redis_sock, numElems, 0, &z_ret);
     array_zip_values_recursive(&z_ret);
 
@@ -2128,24 +2105,28 @@ redis_function_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *
     return SUCCESS;
 }
 
-
 PHP_REDIS_API int
-redis_function_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_function_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                        zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_function_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_BOOL:
+            return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                          redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_STRING:
+            return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_FUNCTION:
+            return redis_function_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                        redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
-static int
-redis_command_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+int
+redis_command_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                         zval *z_tab, RedisCmdCtx ctx)
 {
     int numElems;
     zval z_ret;
@@ -2155,34 +2136,39 @@ redis_command_info_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zv
         return FAILURE;
     }
 
-    array_init(&z_ret);
-    redis_read_multibulk_recursive(redis_sock, numElems, 0, &z_ret);
+    redis_array_init_reply(&z_ret, numElems);
+    redis_read_multibulk_recursive(redis_sock, numElems, 1, &z_ret);
     REDIS_RETURN_ZVAL(redis_sock, z_tab, z_ret);
 
     return SUCCESS;
 }
 
 PHP_REDIS_API int
-redis_command_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_command_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                       zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_command_info_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_COMMAND_INFO:
+            return redis_command_info_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                            redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_LONG:
+            return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                       redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_MULTIBULK_RAW:
+            return redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_VARIANT_STRINGS:
+            return redis_read_variant_reply_strings(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                    redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
 /* Helper function to consume Redis stream message data.  This is useful for
  * multiple stream callers (e.g. XREAD[GROUP], and X[REV]RANGE handlers). */
 PHP_REDIS_API int
-redis_read_stream_messages(RedisSock *redis_sock, int count, zval *z_ret
-                          )
-{
+redis_read_stream_messages(RedisSock *redis_sock, int count, zval *z_ret) {
     zval z_message;
     int i, mhdr, fields;
     char *id = NULL;
@@ -2190,6 +2176,8 @@ redis_read_stream_messages(RedisSock *redis_sock, int count, zval *z_ret
 
     /* Iterate over each message */
     for (i = 0; i < count; i++) {
+        id = NULL;
+
         /* Consume inner multi-bulk header, message ID itself and finally
          * the multi-bulk header for field and values */
         if ((read_mbulk_header(redis_sock, &mhdr) < 0 || mhdr != 2) ||
@@ -2204,8 +2192,12 @@ redis_read_stream_messages(RedisSock *redis_sock, int count, zval *z_ret
         if (fields < 0) {
             add_assoc_null_ex(z_ret, id, idlen);
         } else {
-            array_init(&z_message);
-            redis_mbulk_reply_loop(redis_sock, &z_message, fields, UNSERIALIZE_VALS);
+            redis_array_init_reply(&z_message, fields);
+            if (redis_mbulk_reply_loop(redis_sock, &z_message, fields, UNSERIALIZE_VALS) < 0) {
+                zval_ptr_dtor_nogc(&z_message);
+                efree(id);
+                return -1;
+            }
             array_zip_values_and_scores(redis_sock, &z_message, SCORE_DECODE_NONE);
             add_assoc_zval_ex(z_ret, id, idlen, &z_message);
         }
@@ -2217,17 +2209,21 @@ redis_read_stream_messages(RedisSock *redis_sock, int count, zval *z_ret
 
 PHP_REDIS_API int
 redis_xrange_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                   zval *z_tab, void *ctx)
+                   zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_messages;
     int messages;
 
-    array_init(&z_messages);
+    if (read_mbulk_header(redis_sock, &messages) < 0) {
+        REDIS_RESPONSE_ERROR(redis_sock, z_tab);
+        return -1;
+    }
 
-    if (read_mbulk_header(redis_sock, &messages) < 0 ||
-        redis_read_stream_messages(redis_sock, messages, &z_messages) < 0)
+    redis_array_init_reply(&z_messages, messages);
+
+    if (redis_read_stream_messages(redis_sock, messages, &z_messages) < 0)
     {
-        zval_dtor(&z_messages);
+        zval_ptr_dtor_nogc(&z_messages);
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return -1;
     }
@@ -2238,8 +2234,8 @@ redis_xrange_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 }
 
 PHP_REDIS_API int
-redis_read_stream_messages_multi(RedisSock *redis_sock, int count, zval *z_streams
-                                )
+redis_read_stream_messages_multi(RedisSock *redis_sock, int count,
+                                 zval *z_streams)
 {
     zval z_messages;
     int i, shdr, messages;
@@ -2247,6 +2243,8 @@ redis_read_stream_messages_multi(RedisSock *redis_sock, int count, zval *z_strea
     int idlen;
 
     for (i = 0; i < count; i++) {
+        id = NULL;
+
         if ((read_mbulk_header(redis_sock, &shdr) < 0 || shdr != 2) ||
             (id = redis_sock_read(redis_sock, &idlen)) == NULL ||
             read_mbulk_header(redis_sock, &messages) < 0)
@@ -2255,7 +2253,7 @@ redis_read_stream_messages_multi(RedisSock *redis_sock, int count, zval *z_strea
             return -1;
         }
 
-        array_init(&z_messages);
+        redis_array_init_reply(&z_messages, messages);
 
         if (redis_read_stream_messages(redis_sock, messages, &z_messages) < 0)
             goto failure;
@@ -2267,15 +2265,15 @@ redis_read_stream_messages_multi(RedisSock *redis_sock, int count, zval *z_strea
     return 0;
 failure:
     efree(id);
-    zval_dtor(&z_messages);
+    zval_ptr_dtor_nogc(&z_messages);
     return -1;
 }
 
 PHP_REDIS_API int
 redis_xread_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                  zval *z_tab, void *ctx)
+                  zval *z_tab, RedisCmdCtx ctx)
 {
-    zval z_rv;
+    zval z_rv = {0};
     int streams;
 
     if (read_mbulk_header(redis_sock, &streams) < 0)
@@ -2284,7 +2282,7 @@ redis_xread_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     if (streams == -1 && redis_sock->null_mbulk_as_null) {
         ZVAL_NULL(&z_rv);
     } else {
-        array_init(&z_rv);
+        redis_array_init_reply(&z_rv, streams);
         if (redis_read_stream_messages_multi(redis_sock, streams, &z_rv) < 0)
             goto cleanup;
     }
@@ -2293,7 +2291,7 @@ redis_xread_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     return 0;
 
 cleanup:
-    zval_dtor(&z_rv);
+    zval_ptr_dtor_nogc(&z_rv);
 failure:
     REDIS_RESPONSE_ERROR(redis_sock, z_tab);
     return -1;
@@ -2306,7 +2304,7 @@ redis_read_xclaim_ids(RedisSock *redis_sock, int count, zval *rv) {
     REDIS_REPLY_TYPE type;
     char *id = NULL;
     int i, fields, idlen;
-    long li;
+    long long li;
 
     for (i = 0; i < count; i++) {
         id = NULL;
@@ -2314,11 +2312,11 @@ redis_read_xclaim_ids(RedisSock *redis_sock, int count, zval *rv) {
         /* Consume inner reply type */
         if (redis_read_reply_type(redis_sock, &type, &li) < 0 ||
             (type != TYPE_BULK && type != TYPE_MULTIBULK) ||
-            (type == TYPE_BULK && li <= 0)) return -1;
+            (type == TYPE_BULK && (li <= 0 || li > INT_MAX))) return -1;
 
         /* TYPE_BULK is the JUSTID variant, otherwise it's standard xclaim response */
         if (type == TYPE_BULK) {
-            if ((id = redis_sock_read_bulk_reply(redis_sock, (size_t)li)) == NULL)
+            if ((id = redis_sock_read_bulk_reply(redis_sock, li)) == NULL)
                 return -1;
 
             add_next_index_stringl(rv, id, li);
@@ -2331,9 +2329,13 @@ redis_read_xclaim_ids(RedisSock *redis_sock, int count, zval *rv) {
                 return -1;
             }
 
-            array_init(&z_msg);
+            redis_array_init_reply(&z_msg, fields);
 
-            redis_mbulk_reply_loop(redis_sock, &z_msg, fields, UNSERIALIZE_VALS);
+            if (redis_mbulk_reply_loop(redis_sock, &z_msg, fields, UNSERIALIZE_VALS) < 0) {
+                zval_ptr_dtor_nogc(&z_msg);
+                efree(id);
+                return -1;
+            }
             array_zip_values_and_scores(redis_sock, &z_msg, SCORE_DECODE_NONE);
             add_assoc_zval_ex(rv, id, idlen, &z_msg);
             efree(id);
@@ -2345,14 +2347,18 @@ redis_read_xclaim_ids(RedisSock *redis_sock, int count, zval *rv) {
 
 /* Read an X[AUTO]CLAIM reply having already consumed the reply-type byte. */
 PHP_REDIS_API int
-redis_read_xclaim_reply(RedisSock *redis_sock, int count, int is_xautoclaim, zval *rv) {
+redis_read_xclaim_reply(RedisSock *redis_sock, int count, int is_xautoclaim,
+                        zval *rv)
+{
     REDIS_REPLY_TYPE type;
     zval z_msgs = {0};
     char *id = NULL;
-    long id_len = 0;
+    long long id_len = 0;
     int messages = 0;
 
-    ZEND_ASSERT(!is_xautoclaim || (count == 2 || count == 3));
+    if (is_xautoclaim && (count != 2 && count != 3)) {
+        return -1;
+    }
 
     ZVAL_UNDEF(rv);
 
@@ -2369,7 +2375,7 @@ redis_read_xclaim_reply(RedisSock *redis_sock, int count, int is_xautoclaim, zva
         messages = count;
     }
 
-    array_init(&z_msgs);
+    redis_array_init_reply(&z_msgs, messages);
 
     if (redis_read_xclaim_ids(redis_sock, messages, &z_msgs) < 0)
         goto failure;
@@ -2381,7 +2387,7 @@ redis_read_xclaim_reply(RedisSock *redis_sock, int count, int is_xautoclaim, zva
         if (count == 3 && redis_sock_read_multibulk_reply_zval(redis_sock, &z_deleted) == NULL)
             goto failure;
 
-        array_init(rv);
+        redis_array_init_reply(rv, count);
 
         // Package up ID and message
         add_next_index_stringl(rv, id, id_len);
@@ -2400,8 +2406,8 @@ redis_read_xclaim_reply(RedisSock *redis_sock, int count, int is_xautoclaim, zva
     return 0;
 
 failure:
-    zval_dtor(&z_msgs);
-    zval_dtor(rv);
+    zval_ptr_dtor_nogc(&z_msgs);
+    zval_ptr_dtor_nogc(rv);
     if (id) efree(id);
 
     return -1;
@@ -2409,17 +2415,17 @@ failure:
 
 PHP_REDIS_API int
 redis_xclaim_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                   zval *z_tab, void *ctx)
+                   zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_ret = {0};
     int count;
 
-    ZEND_ASSERT(ctx == NULL || ctx == PHPREDIS_CTX_PTR);
+    ZEND_ASSERT(ctx.mode == REDIS_CTX_DEFAULT || ctx.mode == REDIS_CTX_XAUTOCLAIM);
 
     if (read_mbulk_header(redis_sock, &count) < 0)
         goto failure;
 
-    if (redis_read_xclaim_reply(redis_sock, count, ctx == PHPREDIS_CTX_PTR, &z_ret) < 0)
+    if (redis_read_xclaim_reply(redis_sock, count, ctx.mode == REDIS_CTX_XAUTOCLAIM, &z_ret) < 0)
         goto failure;
 
     REDIS_RETURN_ZVAL(redis_sock, z_tab, z_ret);
@@ -2431,14 +2437,15 @@ failure:
     return -1;
 }
 
-PHP_REDIS_API int
-redis_read_xinfo_response(RedisSock *redis_sock, zval *z_ret, int elements)
+static int
+redis_read_xinfo_response_depth(RedisSock *redis_sock, zval *z_ret, int elements,
+                                int depth)
 {
     zval zv;
     int i, len = 0;
     char *key = NULL, *data;
     REDIS_REPLY_TYPE type;
-    long li;
+    long long li;
 
     for (i = 0; i < elements; ++i) {
         if (redis_read_reply_type(redis_sock, &type, &li) < 0) {
@@ -2463,31 +2470,40 @@ redis_read_xinfo_response(RedisSock *redis_sock, zval *z_ret, int elements)
             break;
         case TYPE_INT:
             if (key) {
-                add_assoc_long_ex(z_ret, key, len, li);
+                redis_zval_long_long(&zv, li);
+                add_assoc_zval_ex(z_ret, key, len, &zv);
                 efree(key);
                 key = NULL;
             } else {
-                len = spprintf(&key, 0, "%ld", li);
+                len = spprintf(&key, 0, "%lld", li);
             }
             break;
         case TYPE_MULTIBULK:
-            array_init(&zv);
-            if (redis_read_xinfo_response(redis_sock, &zv, li) != SUCCESS) {
-                zval_dtor(&zv);
+            if (depth >= REDIS_REPLY_MAX_DEPTH) {
+                redis_reply_depth_exceeded(redis_sock);
+                goto failure;
+            }
+            redis_array_init_reply(&zv, li);
+            if (redis_read_xinfo_response_depth(redis_sock, &zv, li, depth + 1) != SUCCESS) {
+                zval_ptr_dtor_nogc(&zv);
                 goto failure;
             }
             if (key) {
                 add_assoc_zval_ex(z_ret, key, len, &zv);
                 efree(key);
                 key = NULL;
-            } else {
-                add_next_index_zval(z_ret, &zv);
+            } else if (add_next_index_zval(z_ret, &zv) == FAILURE) {
+                /* An earlier key can take the array's last integer index */
+                zval_ptr_dtor_nogc(&zv);
             }
             break;
         default:
             goto failure;
         }
     }
+
+    /* An odd number of elements leaves a key without a value */
+    if (key) efree(key);
 
     return SUCCESS;
 
@@ -2497,11 +2513,18 @@ failure:
 }
 
 PHP_REDIS_API int
+redis_read_xinfo_response(RedisSock *redis_sock, zval *z_ret, int elements)
+{
+    return redis_read_xinfo_response_depth(redis_sock, z_ret, elements, 1);
+}
+
+PHP_REDIS_API int
 redis_read_vinfo_response(RedisSock *redis_sock, zval *z_ret, long long count) {
     char kbuf[256], vbuf[256];
     REDIS_REPLY_TYPE type;
     size_t klen, vlen;
-    long lval;
+    long long lval;
+    zval zv;
 
     if (count < 0 || count % 2 != 0 || Z_TYPE_P(z_ret) != IS_ARRAY) {
         zend_error_noreturn(E_ERROR, "Internal vinfo handler error");
@@ -2527,7 +2550,8 @@ redis_read_vinfo_response(RedisSock *redis_sock, zval *z_ret, long long count) {
                 add_assoc_stringl_ex(z_ret, kbuf, klen, vbuf, vlen);
                 break;
             case TYPE_INT:
-                add_assoc_long_ex(z_ret, kbuf, klen, lval);
+                redis_zval_long_long(&zv, lval);
+                add_assoc_zval_ex(z_ret, kbuf, klen, &zv);
                 break;
             default:
                 return FAILURE;
@@ -2540,7 +2564,7 @@ redis_read_vinfo_response(RedisSock *redis_sock, zval *z_ret, long long count) {
 
 PHP_REDIS_API int
 redis_vinfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                  zval *z_tab, void *ctx)
+                  zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_ret;
     int count;
@@ -2552,10 +2576,10 @@ redis_vinfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
         return FAILURE;
     }
 
-    array_init_size(&z_ret, count / 2);
+    redis_array_init_reply(&z_ret, count / 2);
 
     if (redis_read_vinfo_response(redis_sock, &z_ret, count) != SUCCESS) {
-        zval_dtor(&z_ret);
+        zval_ptr_dtor_nogc(&z_ret);
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return FAILURE;
     }
@@ -2574,7 +2598,7 @@ redis_read_vemb_response(RedisSock *redis_sock, zval *z_ret, long long count) {
     char kbuf[256], *str;
     size_t klen;
     double dval;
-    long tlen;
+    long long tlen;
 
     if (count < 0 || Z_TYPE_P(z_ret) != IS_ARRAY) {
         zend_error_noreturn(E_ERROR, "Internal vemb handler error");
@@ -2610,7 +2634,7 @@ redis_read_vemb_response(RedisSock *redis_sock, zval *z_ret, long long count) {
 
 PHP_REDIS_API int
 redis_vemb_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                 zval *z_tab, void *ctx)
+                 zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_ret;
     int count;
@@ -2620,10 +2644,10 @@ redis_vemb_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
         return FAILURE;
     }
 
-    array_init_size(&z_ret, count);
+    redis_array_init_reply(&z_ret, count);
 
     if (redis_read_vemb_response(redis_sock, &z_ret, count) != SUCCESS) {
-        zval_dtor(&z_ret);
+        zval_ptr_dtor_nogc(&z_ret);
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return FAILURE;
     }
@@ -2635,22 +2659,22 @@ redis_vemb_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 
 PHP_REDIS_API int
 redis_read_vlinks_response(RedisSock *redis_sock, zval *z_ret,
-                           long long elements, void *ctx)
+                           long long elements, RedisCmdCtx ctx)
 {
     long long i;
     zval z_ele;
     int links;
 
-    array_init_size(z_ret, elements);
+    redis_array_init_reply(z_ret, elements);
 
     for (i = 0; i < elements; i++) {
         if (read_mbulk_header(redis_sock, &links) < 0)
             return FAILURE;
 
-        array_init(&z_ele);
+        redis_array_init_reply(&z_ele, links);
         redis_mbulk_reply_loop(redis_sock, &z_ele, links, UNSERIALIZE_KEYS);
 
-        if (ctx == PHPREDIS_CTX_PTR) {
+        if (ctx.mode == REDIS_CTX_WITHSCORES) {
             array_zip_values_and_scores(redis_sock, &z_ele, SCORE_DECODE_DOUBLE);
         }
 
@@ -2662,10 +2686,10 @@ redis_read_vlinks_response(RedisSock *redis_sock, zval *z_ret,
 
 PHP_REDIS_API int
 redis_vlinks_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                   zval *z_tab, void *ctx)
+                   zval *z_tab, RedisCmdCtx ctx)
 {
     int elements;
-    zval z_ret;
+    zval z_ret = {0};
 
     ZVAL_FALSE(&z_ret);
 
@@ -2685,7 +2709,7 @@ redis_vlinks_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     return SUCCESS;
 
 fail:
-    zval_dtor(&z_ret);
+    zval_ptr_dtor_nogc(&z_ret);
     REDIS_RESPONSE_ERROR(redis_sock, z_tab);
     return FAILURE;
 }
@@ -2718,9 +2742,9 @@ redis_deserialize_vgetattr_reply(zval *zret, const char *str, size_t len) {
 
 PHP_REDIS_API int
 redis_vgetattr_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                     zval *z_tab, void *ctx)
+                     zval *z_tab, RedisCmdCtx ctx)
 {
-    zval z_ret;
+    zval z_ret = {0};
     char *attr;
     int len;
 
@@ -2732,7 +2756,7 @@ redis_vgetattr_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 
     if (len == 0) {
         ZVAL_FALSE(&z_ret);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
+    } else if (ctx.mode == REDIS_CTX_DECODE_JSON) {
         if (redis_deserialize_vgetattr_reply(&z_ret, attr, len) != SUCCESS) {
             ZVAL_STRINGL(&z_ret, attr, len);
         }
@@ -2749,18 +2773,23 @@ redis_vgetattr_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 
 PHP_REDIS_API int
 redis_xinfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                  zval *z_tab, void *ctx)
+                  zval *z_tab, RedisCmdCtx ctx)
 {
     zval z_ret;
     int elements;
 
+    if (ctx.mode == REDIS_CTX_VARIANT_STRINGS) {
+        return redis_read_variant_reply_strings(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                                redis_sock, z_tab, ctx);
+    }
+
     if (read_mbulk_header(redis_sock, &elements) == SUCCESS) {
-        array_init(&z_ret);
+        redis_array_init_reply(&z_ret, elements);
         if (redis_read_xinfo_response(redis_sock, &z_ret, elements) == SUCCESS) {
             REDIS_RETURN_ZVAL(redis_sock, z_tab, z_ret);
             return SUCCESS;
         }
-        zval_dtor(&z_ret);
+        zval_ptr_dtor_nogc(&z_ret);
     }
 
     REDIS_RESPONSE_ERROR(redis_sock, z_tab);
@@ -2768,23 +2797,30 @@ redis_xinfo_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 }
 
 PHP_REDIS_API int
-redis_acl_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_acl_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                   zval *z_tab, RedisCmdCtx ctx)
 {
-    if (ctx == NULL) {
-        return redis_read_variant_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR) {
-        return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 1) {
-        return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 2) {
-        return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 3) {
-        return redis_acl_getuser_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else if (ctx == PHPREDIS_CTX_PTR + 4) {
-        return redis_acl_log_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, NULL);
-    } else {
-        ZEND_ASSERT(!"memory corruption?");
-        return FAILURE;
+    switch (ctx.mode) {
+        case REDIS_CTX_VARIANT:
+            return redis_read_variant_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                            redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_BOOL:
+            return redis_boolean_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                          redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_STRING:
+            return redis_string_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                         redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_LONG:
+            return redis_long_response(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                       redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_ACL_GETUSER:
+            return redis_acl_getuser_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                           redis_sock, z_tab, redis_empty_ctx);
+        case REDIS_CTX_ACL_LOG:
+            return redis_acl_log_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                       redis_sock, z_tab, redis_empty_ctx);
+        default:
+            ZEND_UNREACHABLE();
     }
 }
 
@@ -2797,9 +2833,11 @@ redis_read_acl_log_reply(RedisSock *redis_sock, zval *zret, long count) {
         if (read_mbulk_header(redis_sock, &nsub) < 0 || nsub % 2 != 0)
             return FAILURE;
 
-        array_init(&zsub);
-        if (redis_mbulk_reply_zipped_raw_variant(redis_sock, &zsub, nsub) == FAILURE)
+        redis_array_init_reply(&zsub, nsub);
+        if (redis_mbulk_reply_zipped_raw_variant(redis_sock, &zsub, nsub) == FAILURE) {
+            zval_ptr_dtor_nogc(&zsub);
             return FAILURE;
+        }
 
         add_next_index_zval(zret, &zsub);
     }
@@ -2812,7 +2850,7 @@ redis_read_acl_getuser_reply(RedisSock *redis_sock, zval *zret, long count) {
     REDIS_REPLY_TYPE type;
     zval zv;
     char *key, *val;
-    long vlen;
+    long long vlen;
     int klen, i;
 
     for (i = 0; i < count; i += 2) {
@@ -2826,12 +2864,14 @@ redis_read_acl_getuser_reply(RedisSock *redis_sock, zval *zret, long count) {
         }
 
         if (type == TYPE_BULK) {
-            if (!(val = redis_sock_read_bulk_reply(redis_sock, (int)vlen)))
+            if (!(val = redis_sock_read_bulk_reply(redis_sock, (int)vlen))) {
+                efree(key);
                 return FAILURE;
+            }
             add_assoc_stringl_ex(zret, key, klen, val, vlen);
             efree(val);
         } else {
-            array_init(&zv);
+            redis_array_init_reply(&zv, vlen);
             redis_mbulk_reply_loop(redis_sock, &zv, (int)vlen, UNSERIALIZE_NONE);
             add_assoc_zval_ex(zret, key, klen, &zv);
         }
@@ -2842,19 +2882,21 @@ redis_read_acl_getuser_reply(RedisSock *redis_sock, zval *zret, long count) {
     return SUCCESS;
 }
 
-int redis_acl_custom_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx,
-                           int (*cb)(RedisSock*, zval*, long)) {
+int redis_acl_custom_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                           zval *z_tab, RedisCmdCtx ctx,
+                           int (*cb)(RedisSock*, zval*, long))
+{
     REDIS_REPLY_TYPE type;
     int res = FAILURE;
-    zval zret;
-    long len;
+    zval zret = {0};
+    long long len;
 
     if (redis_read_reply_type(redis_sock, &type, &len) == 0 && type == TYPE_MULTIBULK) {
-        array_init(&zret);
+        redis_array_init_reply(&zret, len);
 
         res = cb(redis_sock, &zret, len);
         if (res == FAILURE) {
-            zval_dtor(&zret);
+            zval_ptr_dtor_nogc(&zret);
             ZVAL_FALSE(&zret);
         }
     } else {
@@ -2866,49 +2908,67 @@ int redis_acl_custom_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, 
     return res;
 }
 
-int redis_acl_getuser_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
-    return redis_acl_custom_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, ctx,
-                                  redis_read_acl_getuser_reply);
+int redis_acl_getuser_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                            zval *z_tab, RedisCmdCtx ctx)
+{
+    return redis_acl_custom_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                  z_tab, ctx, redis_read_acl_getuser_reply);
 }
 
-int redis_acl_log_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx) {
-    return redis_acl_custom_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, z_tab, ctx,
-                                  redis_read_acl_log_reply);
+int redis_acl_log_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                        zval *z_tab, RedisCmdCtx ctx)
+{
+    return redis_acl_custom_reply(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                  z_tab, ctx, redis_read_acl_log_reply);
 }
 
 /* Zipped key => value reply but we don't touch anything (e.g. CONFIG GET) */
-PHP_REDIS_API int redis_mbulk_reply_zipped_raw(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+PHP_REDIS_API int
+redis_mbulk_reply_zipped_raw(INTERNAL_FUNCTION_PARAMETERS,
+                             RedisSock *redis_sock, zval *z_tab,
+                             RedisCmdCtx ctx)
 {
     return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-        z_tab, UNSERIALIZE_NONE, SCORE_DECODE_NONE);
+                                    z_tab, UNSERIALIZE_NONE, SCORE_DECODE_NONE);
 }
 
 /* Zipped key => value reply unserializing keys and decoding the score as an integer (PUBSUB) */
-PHP_REDIS_API int redis_mbulk_reply_zipped_keys_int(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                                               zval *z_tab, void *ctx)
+PHP_REDIS_API int
+redis_mbulk_reply_zipped_keys_int(INTERNAL_FUNCTION_PARAMETERS,
+                                  RedisSock *redis_sock, zval *z_tab,
+                                  RedisCmdCtx ctx)
 {
-    return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-        z_tab, UNSERIALIZE_KEYS, SCORE_DECODE_INT);
+    return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                    redis_sock, z_tab, UNSERIALIZE_KEYS,
+                                    SCORE_DECODE_INT);
 }
 
-/* Zipped key => value reply unserializing keys and decoding the score as a double (ZSET commands) */
-PHP_REDIS_API int redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                                                    zval *z_tab, void *ctx)
+/* Zipped key => value reply unserializing keys and decoding the score as a
+ * double (ZSET commands) */
+PHP_REDIS_API int
+redis_mbulk_reply_zipped_keys_dbl(INTERNAL_FUNCTION_PARAMETERS,
+                                  RedisSock *redis_sock, zval *z_tab,
+                                  RedisCmdCtx ctx)
 {
-    return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-        z_tab, UNSERIALIZE_KEYS, SCORE_DECODE_DOUBLE);
+    return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                                    redis_sock, z_tab, UNSERIALIZE_KEYS,
+                                    SCORE_DECODE_DOUBLE);
 }
 
-/* Zipped key => value reply where only the values are unserialized (e.g. HMGET) */
-PHP_REDIS_API int redis_mbulk_reply_zipped_vals(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                                               zval *z_tab, void *ctx)
+/* Zipped key => value reply where only the values are unserialized (e.g.
+ * HMGET) */
+PHP_REDIS_API int
+redis_mbulk_reply_zipped_vals(INTERNAL_FUNCTION_PARAMETERS,
+                              RedisSock *redis_sock, zval *z_tab,
+                              RedisCmdCtx ctx)
 {
     return redis_mbulk_reply_zipped(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
-        z_tab, UNSERIALIZE_VALS, SCORE_DECODE_NONE);
+                                    z_tab, UNSERIALIZE_VALS, SCORE_DECODE_NONE);
 }
 
 PHP_REDIS_API int
-redis_1_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_1_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                 zval *z_tab, RedisCmdCtx ctx)
 {
     char *response;
     int response_len;
@@ -2919,7 +2979,7 @@ redis_1_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_ta
         efree(response);
     }
 
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_BOOL(ret);
     } else {
         add_next_index_bool(z_tab, ret);
@@ -2948,9 +3008,9 @@ static int redis_bulk_resp_to_zval(RedisSock *redis_sock, zval *zdst, int *dstle
 
 PHP_REDIS_API int
 redis_string_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                      zval *z_tab, void *ctx)
+                      zval *z_tab, RedisCmdCtx ctx)
 {
-    zval zret;
+    zval zret = {0};
     int ret;
 
     ret = redis_bulk_resp_to_zval(redis_sock, &zret, NULL);
@@ -2961,8 +3021,9 @@ redis_string_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 }
 
 PHP_REDIS_API int
-redis_bulk_withmeta_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                             zval *z_tab, void *ctx)
+redis_bulk_withmeta_response(INTERNAL_FUNCTION_PARAMETERS,
+                             RedisSock *redis_sock, zval *z_tab,
+                             RedisCmdCtx ctx)
 {
     zval zret, zbulk;
     int len, ret;
@@ -2971,7 +3032,7 @@ redis_bulk_withmeta_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock
 
     redis_with_metadata(&zret, &zbulk, len);
 
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_ZVAL(&zret, 0, 1);
     } else {
         add_next_index_zval(z_tab, &zret);
@@ -2983,7 +3044,7 @@ redis_bulk_withmeta_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock
 /* like string response, but never unserialized. */
 PHP_REDIS_API int
 redis_ping_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                    zval *z_tab, void *ctx)
+                    zval *z_tab, RedisCmdCtx ctx)
 {
 
     char *response;
@@ -2995,7 +3056,7 @@ redis_ping_response(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return FAILURE;
     }
-    if (IS_ATOMIC(redis_sock)) {
+    if (redis_sock_is_atomic(redis_sock)) {
         RETVAL_STRINGL(response, response_len);
     } else {
         add_next_index_stringl(z_tab, response, response_len);
@@ -3047,7 +3108,7 @@ redis_sock_configure(RedisSock *redis_sock, HashTable *opts)
                 redis_sock->persistent_id = zval_get_string(val);
                 redis_sock->persistent = 1;
             } else {
-                redis_sock->persistent = zval_is_true(val);
+                redis_sock->persistent = zend_is_true(val);
             }
         } else if (zend_string_equals_literal_ci(zkey, "maxRetries")) {
             if (Z_TYPE_P(val) != IS_LONG || Z_LVAL_P(val) < 0) {
@@ -3062,7 +3123,7 @@ redis_sock_configure(RedisSock *redis_sock, HashTable *opts)
             }
             redis_sock->retry_interval = zval_get_long(val);
         } else if (zend_string_equals_literal_ci(zkey, "ssl")) {
-            if (redis_sock_set_stream_context(redis_sock, val) != SUCCESS) {
+            if (redis_sock_set_context_zval(redis_sock, val) != SUCCESS) {
                 REDIS_VALUE_EXCEPTION("Invalid SSL context options");
                 return FAILURE;
             }
@@ -3095,14 +3156,14 @@ redis_sock_configure(RedisSock *redis_sock, HashTable *opts)
  * redis_sock_create
  */
 PHP_REDIS_API RedisSock*
-redis_sock_create(char *host, int host_len, int port,
-                  double timeout, double read_timeout,
-                  int persistent, char *persistent_id,
-                  long retry_interval)
+redis_sock_create(RedisSockType type, const char *host, int host_len, int port,
+                  double timeout, double read_timeout, int persistent,
+                  const char *persistent_id, long retry_interval)
 {
     RedisSock *redis_sock;
 
     redis_sock = ecalloc(1, sizeof(RedisSock));
+    redis_sock->type = type;
     redis_sock->host = zend_string_init(host, host_len, 0);
     redis_sock->status = REDIS_SOCK_STATUS_DISCONNECTED;
     redis_sock->retry_interval = retry_interval * 1000;
@@ -3155,7 +3216,7 @@ static php_socket_t redis_stream_fd_for_select(php_stream *stream) {
 }
 
 static int redis_detect_dirty_config(void) {
-    int val = INI_INT("redis.pconnect.pool_detect_dirty");
+    const int val = zend_ini_long_literal("redis.pconnect.pool_detect_dirty");
 
     if (val >= 0 && val <= 2)
         return val;
@@ -3166,15 +3227,20 @@ static int redis_detect_dirty_config(void) {
 }
 
 static int redis_pool_poll_timeout(void) {
-    int val = INI_INT("redis.pconnect.pool_poll_timeout");
+    const int val = zend_ini_long_literal("redis.pconnect.pool_poll_timeout");
     if (val >= 0)
         return val;
 
     return 0;
 }
 
-#define REDIS_POLL_FD_SET(_pfd, _fd, _events) \
-    (_pfd).fd = _fd; (_pfd).events = _events; (_pfd).revents = 0
+static zend_always_inline void
+redis_poll_fd_set(php_pollfd *pfd, php_socket_t fd, int events)
+{
+    pfd->fd = fd;
+    pfd->events = events;
+    pfd->revents = 0;
+}
 
 /* Try to determine if the socket is out of sync (has unconsumed replies) */
 static int redis_stream_detect_dirty(php_stream *stream) {
@@ -3197,7 +3263,7 @@ static int redis_stream_detect_dirty(php_stream *stream) {
             return FAILURE;
 
         /* Seek to the end of buffered data */
-        zend_off_t offset = stream->writepos - stream->readpos;
+        const zend_off_t offset = stream->writepos - stream->readpos;
         if (php_stream_seek(stream, offset, SEEK_CUR) == FAILURE)
             return FAILURE;
     }
@@ -3207,7 +3273,7 @@ static int redis_stream_detect_dirty(php_stream *stream) {
         return FAILURE;
 
     /* We want to detect a readable socket (it shouldn't be) */
-    REDIS_POLL_FD_SET(pfd, fd, PHP_POLLREADABLE);
+    redis_poll_fd_set(&pfd, fd, PHP_POLLREADABLE);
     rv = php_poll2(&pfd, 1, redis_pool_poll_timeout());
 
     /* If we detect the socket is readable, it's dirty which is
@@ -3217,8 +3283,24 @@ static int redis_stream_detect_dirty(php_stream *stream) {
     return rv == 0 ? SUCCESS : FAILURE;
 }
 
+/* Read and validate a RESP line without throwing or disconnecting. */
+PHP_REDIS_API int
+redis_sock_gets_silent(RedisSock *redis_sock, char *buf, int buf_size, size_t *line_size)
+{
+    if (redis_sock_get_line(redis_sock, buf, buf_size, line_size) == NULL ||
+        *line_size < 2 || memcmp(buf + *line_size - 2, ZEND_STRL("\r\n")) != 0)
+    {
+        return FAILURE;
+    }
+
+    *line_size -= 2;
+    buf[*line_size] = '\0';
+
+    return SUCCESS;
+}
+
 static inline zend_bool
-redis_check_echo_response(RedisSock *redis_sock, char *hdr, const char *id,
+redis_check_echo_response(RedisSock *redis_sock, const char *hdr, const char *id,
                           size_t idlen)
 {
     char buf[256] = {0};
@@ -3226,14 +3308,14 @@ redis_check_echo_response(RedisSock *redis_sock, char *hdr, const char *id,
 
     /* Sentinel doesn't have ECHO but it will contain the ID in the error
      * message so just check that */
-    if (redis_sock->sentinel) {
+    if (redis_sock->type == REDIS_SOCK_SENTINEL) {
         return redis_strncmp(hdr, ZEND_STRL("-ERR unknown command")) == 0 &&
                strstr(hdr, id) != NULL;
     }
 
     /* Non-sentinel: Read and verify the ID */
     return *hdr == TYPE_BULK && atoi(hdr + 1) == idlen &&
-           redis_sock_gets(redis_sock, buf, sizeof(buf) - 1, &len) == 0 &&
+           redis_sock_gets_silent(redis_sock, buf, sizeof(buf) - 1, &len) == SUCCESS &&
            redis_strncmp(buf, id, idlen) == 0;
 }
 
@@ -3241,8 +3323,8 @@ static int
 redis_sock_check_liveness(RedisSock *redis_sock)
 {
     char id[64], inbuf[256] = {0};
+    smart_str cmd = {0};
     int idlen, auth;
-    smart_string cmd = {0};
     size_t len;
 
     /* Short circuit if PHP detects the stream isn't live */
@@ -3255,7 +3337,7 @@ redis_sock_check_liveness(RedisSock *redis_sock)
         goto failure;
 
     redis_sock->status = REDIS_SOCK_STATUS_CONNECTED;
-    if (!INI_INT("redis.pconnect.echo_check_liveness")) {
+    if (!zend_ini_long_literal("redis.pconnect.echo_check_liveness")) {
         return SUCCESS;
     }
 
@@ -3264,17 +3346,20 @@ redis_sock_check_liveness(RedisSock *redis_sock)
 
     /* ECHO challenge/response */
     idlen = redis_uniqid(id, sizeof(id));
-    REDIS_CMD_INIT_SSTR_STATIC(&cmd, 1, "ECHO");
-    redis_cmd_append_sstr(&cmd, id, idlen);
+    resp_str_cat_cmd_literal(&cmd, "ECHO", 1);
 
-    /* Send command(s) and make sure we can consume reply(ies) */
-    if (redis_sock_write(redis_sock, cmd.c, cmd.len) < 0) {
-        smart_string_free(&cmd);
+    resp_str_cat_str(&cmd, id, idlen);
+
+    /* Probe only this stream, without throwing, reconnecting, or changing pool
+     * accounting.  The caller will replace it if the probe fails. */
+    if (redis_sock_write_raw(redis_sock, ZSTR_VAL(cmd.s), ZSTR_LEN(cmd.s)) != ZSTR_LEN(cmd.s)) {
+        smart_str_free(&cmd);
         goto failure;
     }
-    smart_string_free(&cmd);
 
-    if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf) - 1, &len) < 0) {
+    smart_str_free(&cmd);
+
+    if (redis_sock_gets_silent(redis_sock, inbuf, sizeof(inbuf) - 1, &len) == FAILURE) {
         goto failure;
     }
 
@@ -3283,13 +3368,13 @@ redis_sock_check_liveness(RedisSock *redis_sock)
             redis_strncmp(inbuf, ZEND_STRL("-ERR Client sent AUTH")) == 0)
         {
             /* successfully authenticated or authentication isn't required */
-            if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf) - 1, &len) < 0) {
+            if (redis_sock_gets_silent(redis_sock, inbuf, sizeof(inbuf) - 1, &len) == FAILURE) {
                 goto failure;
             }
         } else if (redis_strncmp(inbuf, ZEND_STRL("-NOAUTH")) == 0) {
             /* connection is fine but authentication failed, next command must
              * fail too */
-            if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf) - 1, &len) < 0
+            if (redis_sock_gets_silent(redis_sock, inbuf, sizeof(inbuf) - 1, &len) == FAILURE
                 || redis_strncmp(inbuf, ZEND_STRL("-NOAUTH")) != 0)
             {
                 goto failure;
@@ -3319,17 +3404,67 @@ failure:
     return FAILURE;
 }
 
+static php_stream_context *
+alloc_stream_context(const RedisSock *redis_sock) {
+    php_stream_context *ctx;
+    zend_string *zkey;
+    zval *z_ele;
+
+    if (redis_sock->context == NULL)
+        return NULL;
+
+    ctx = php_stream_context_alloc();
+
+    ZEND_HASH_FOREACH_STR_KEY_VAL(redis_sock->context, zkey, z_ele) {
+        if (zkey != NULL) {
+            php_stream_context_set_option(ctx, "ssl", ZSTR_VAL(zkey), z_ele);
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return ctx;
+}
+
+/* Apply our read timeout to the stream.  Zero means PHP's
+ * default_socket_timeout, which is what a new stream starts with. */
+static void
+redis_sock_apply_read_timeout(RedisSock *redis_sock)
+{
+    struct timeval tv;
+
+    tv.tv_sec  = (time_t)redis_sock->read_timeout;
+    tv.tv_usec = (int)((redis_sock->read_timeout - tv.tv_sec) * 1000000);
+    if (tv.tv_sec == 0 && tv.tv_usec == 0)
+        tv.tv_sec = zend_ini_long_literal("default_socket_timeout");
+
+    php_stream_set_option(redis_sock->stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
+}
+
+/* Set our read timeout, applying it at once if we are connected */
+PHP_REDIS_API void
+redis_sock_set_read_timeout(RedisSock *redis_sock, double read_timeout)
+{
+    redis_sock->read_timeout = read_timeout;
+    if (redis_sock->stream)
+        redis_sock_apply_read_timeout(redis_sock);
+}
+
 /**
  * redis_sock_connect
  */
-PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
+static int redis_sock_connect_impl(RedisSock *redis_sock, zend_bool fresh)
 {
-    struct timeval tv, read_tv, *tv_ptr = NULL;
+    struct timeval tv, *tv_ptr = NULL;
     zend_string *persistent_id = NULL, *estr = NULL;
-    char host[1024], scheme[8], *pos, *address;
+    char host[1024], scheme[8];
+    const char *pos, *address;
     const char *fmtstr = "%s://%s:%d";
-    int host_len, usocket = 0, err = 0, tcp_flag = 1;
+    int host_len, usocket = 0, err = 0;
+    const int tcp_flag = 1;
     ConnectionPool *p = NULL;
+    php_stream_context *ctx;
+
+    // Monotonically incrementing persistent id counter
+    static unsigned long long counter = 0;
 
     if (redis_sock->stream != NULL) {
         redis_sock_disconnect(redis_sock, 0, 1);
@@ -3337,7 +3472,7 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
 
     address = ZSTR_VAL(redis_sock->host);
     if ((pos = strstr(address, "://")) == NULL) {
-        strcpy(scheme, redis_sock->stream_ctx ? "ssl" : "tcp");
+        strcpy(scheme, redis_sock->context ? "ssl" : "tcp");
     } else {
         snprintf(scheme, sizeof(scheme), "%.*s", (int)(pos - address), address);
         address = pos + sizeof("://") - 1;
@@ -3360,11 +3495,14 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
     }
 
     if (redis_sock->persistent) {
-        if (INI_INT("redis.pconnect.pooling_enabled")) {
+        if (zend_ini_long_literal("redis.pconnect.pooling_enabled")) {
             p = redis_sock_get_connection_pool(redis_sock);
-            if (zend_llist_count(&p->list) > 0) {
+            if (!fresh && zend_llist_count(&p->list) > 0) {
                 redis_sock->stream = *(php_stream **)zend_llist_get_last(&p->list);
                 zend_llist_remove_tail(&p->list);
+
+                /* The stream still has the read timeout of its last user */
+                redis_sock_apply_read_timeout(redis_sock);
 
                 if (redis_sock_check_liveness(redis_sock) == SUCCESS) {
                     return SUCCESS;
@@ -3373,14 +3511,15 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
                 p->nb_active--;
             }
 
-            int limit = INI_INT("redis.pconnect.connection_limit");
+            const int limit = zend_ini_long_literal("redis.pconnect.connection_limit");
             if (limit > 0 && p->nb_active >= limit) {
                 redis_sock_set_err(redis_sock, ZEND_STRL("Connection limit reached"));
                 return FAILURE;
             }
 
             gettimeofday(&tv, NULL);
-            persistent_id = strpprintf(0, "phpredis_%ld%ld", tv.tv_sec, (long)tv.tv_usec);
+            persistent_id = strpprintf(0, "phpredis_%ld%ld:%llu", tv.tv_sec,
+                                       (long)tv.tv_usec, ++counter);
         } else {
             if (redis_sock->persistent_id) {
                 persistent_id = strpprintf(0, "phpredis:%s:%s", host, ZSTR_VAL(redis_sock->persistent_id));
@@ -3396,10 +3535,21 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
         tv_ptr = &tv;
     }
 
+    ctx = alloc_stream_context(redis_sock);
+
     redis_sock->stream = php_stream_xport_create(host, host_len,
         0, STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT,
         persistent_id ? ZSTR_VAL(persistent_id) : NULL,
-        tv_ptr, redis_sock->stream_ctx, &estr, &err);
+        tv_ptr, ctx, &estr, &err);
+
+    /* Drop our local reference to the stream context. A newly opened stream
+     * retains its own reference; a failed connect or reused persistent stream
+     * does not, so zend_list_delete() frees it immediately. */
+    if (ctx) {
+        ZEND_ASSERT(GC_REFCOUNT(ctx->res) == 1 ||
+                    (redis_sock->stream && GC_REFCOUNT(ctx->res) == 2));
+        zend_list_delete(ctx->res);
+    }
 
     if (persistent_id) {
         zend_string_release(persistent_id);
@@ -3417,28 +3567,49 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
 
     /* Attempt to set TCP_NODELAY/TCP_KEEPALIVE if we're not using a unix socket. */
     if (!usocket) {
-        php_netstream_data_t *sock = (php_netstream_data_t*)redis_sock->stream->abstract;
-        err = setsockopt(sock->socket, IPPROTO_TCP, TCP_NODELAY, (char*) &tcp_flag, sizeof(tcp_flag));
+        const php_netstream_data_t *sock = redis_sock->stream->abstract;
+        const int tcp_keepalive = redis_sock->tcp_keepalive;
+        err = setsockopt(sock->socket, IPPROTO_TCP, TCP_NODELAY, (const char*) &tcp_flag, sizeof(tcp_flag));
         PHPREDIS_NOTUSED(err);
-        err = setsockopt(sock->socket, SOL_SOCKET, SO_KEEPALIVE, (char*) &redis_sock->tcp_keepalive, sizeof(redis_sock->tcp_keepalive));
+        err = setsockopt(sock->socket, SOL_SOCKET, SO_KEEPALIVE, (const char*) &tcp_keepalive, sizeof(tcp_keepalive));
         PHPREDIS_NOTUSED(err);
     }
 
     php_stream_auto_cleanup(redis_sock->stream);
 
-    read_tv.tv_sec  = (time_t)redis_sock->read_timeout;
-    read_tv.tv_usec = (int)((redis_sock->read_timeout - read_tv.tv_sec) * 1000000);
-
-    if (read_tv.tv_sec != 0 || read_tv.tv_usec != 0) {
-        php_stream_set_option(redis_sock->stream,PHP_STREAM_OPTION_READ_TIMEOUT,
-            0, &read_tv);
-    }
+    redis_sock_apply_read_timeout(redis_sock);
     php_stream_set_option(redis_sock->stream,
         PHP_STREAM_OPTION_WRITE_BUFFER, PHP_STREAM_BUFFER_NONE, NULL);
 
     redis_sock->status = REDIS_SOCK_STATUS_CONNECTED;
 
     return SUCCESS;
+}
+
+PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
+{
+    return redis_sock_connect_impl(redis_sock, 0);
+}
+
+PHP_REDIS_API int redis_sock_reconnect(RedisSock *redis_sock)
+{
+    int ret, max_retries = redis_sock->max_retries;
+
+    redis_sock_disconnect(redis_sock, 1, 1);
+    redis_sock_clear_err(redis_sock);
+
+    /* Handshake retries must not silently borrow a pooled connection. */
+    redis_sock->max_retries = 0;
+    ret = redis_sock_connect_impl(redis_sock, 1);
+    if (ret == SUCCESS)
+        ret = redis_sock_server_open(redis_sock);
+    redis_sock->max_retries = max_retries;
+
+    if (ret != SUCCESS) {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        redis_sock->status = REDIS_SOCK_STATUS_FAILED;
+    }
+    return ret;
 }
 
 /**
@@ -3449,6 +3620,8 @@ redis_sock_server_open(RedisSock *redis_sock)
 {
     if (redis_sock) {
         switch (redis_sock->status) {
+        case REDIS_SOCK_STATUS_FAILED:
+            return FAILURE;
         case REDIS_SOCK_STATUS_DISCONNECTED:
             if (redis_sock_connect(redis_sock) != SUCCESS) {
                 break;
@@ -3487,12 +3660,11 @@ redis_sock_disconnect(RedisSock *redis_sock, int force, int is_reset_mode)
     } else if (redis_sock->stream) {
         if (redis_sock->persistent) {
             ConnectionPool *p = NULL;
-            if (INI_INT("redis.pconnect.pooling_enabled")) {
+            if (zend_ini_long_literal("redis.pconnect.pooling_enabled")) {
                 p = redis_sock_get_connection_pool(redis_sock);
             }
-            if (force || !IS_ATOMIC(redis_sock)) {
+            if (force || !redis_sock_is_atomic(redis_sock)) {
                 php_stream_pclose(redis_sock->stream);
-                redis_free_reply_callbacks(redis_sock);
                 if (p) p->nb_active--;
             } else if (p) {
                 zend_llist_prepend_element(&p->list, &redis_sock->stream);
@@ -3502,11 +3674,18 @@ redis_sock_disconnect(RedisSock *redis_sock, int force, int is_reset_mode)
         }
         redis_sock->stream = NULL;
     }
+    /* An in-place reconnect (is_reset_mode == 0) keeps the buffered pipeline,
+     * so it must keep its reply callbacks and commands too. */
     if (is_reset_mode) {
+        redis_free_reply_callbacks(redis_sock);
+        smart_string_free(&redis_sock->pipeline_cmd);
         redis_sock->mode = ATOMIC;
     }
     redis_sock->status = REDIS_SOCK_STATUS_DISCONNECTED;
     redis_sock->watching = 0;
+
+    /* READONLY lives on the server, so it cannot survive the stream */
+    redis_sock->readonly = 0;
 
     return SUCCESS;
 }
@@ -3517,11 +3696,7 @@ redis_sock_disconnect(RedisSock *redis_sock, int force, int is_reset_mode)
 PHP_REDIS_API void
 redis_sock_set_err(RedisSock *redis_sock, const char *msg, int msg_len)
 {
-    // Free our last error
-    if (redis_sock->err != NULL) {
-        zend_string_release(redis_sock->err);
-        redis_sock->err = NULL;
-    }
+    redis_sock_clear_err(redis_sock);
 
     if (msg != NULL && msg_len > 0) {
         // Copy in our new error message
@@ -3529,29 +3704,49 @@ redis_sock_set_err(RedisSock *redis_sock, const char *msg, int msg_len)
     }
 }
 
-PHP_REDIS_API int
-redis_sock_set_stream_context(RedisSock *redis_sock, zval *options)
+PHP_REDIS_API void redis_sock_clear_err(RedisSock *redis_sock) {
+    if (redis_sock->err == NULL)
+        return;
+
+    zend_string_release(redis_sock->err);
+    redis_sock->err = NULL;
+}
+
+static zend_always_inline void
+redis_gc_try_addref(HashTable *ht)
 {
-    zend_string *zkey;
-    zval *z_ele;
+#if PHP_VERSION_ID < 80000
+    if (ht && !(GC_FLAGS(ht) & GC_IMMUTABLE)) {
+        GC_ADDREF(ht);
+    }
+#else
+    GC_TRY_ADDREF(ht);
+#endif
+}
 
-    if (!redis_sock || Z_TYPE_P(options) != IS_ARRAY)
-        return FAILURE;
 
-    if (!redis_sock->stream_ctx)
-        redis_sock->stream_ctx = php_stream_context_alloc();
+void redis_sock_set_context(RedisSock *redis_sock, HashTable *ht) {
+    redis_sock_free_context(redis_sock);
 
-    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(options), zkey, z_ele) {
-        if (zkey != NULL) {
-            php_stream_context_set_option(redis_sock->stream_ctx, "ssl", ZSTR_VAL(zkey), z_ele);
-        }
-    } ZEND_HASH_FOREACH_END();
+    if (ht == NULL)
+        return;
 
-    return SUCCESS;
+    redis_gc_try_addref(ht);
+    redis_sock->context = ht;
+}
+
+int redis_sock_set_context_zval(RedisSock *redis_sock, const zval *zv) {
+    HashTable *ht;
+
+    ht = zv && Z_TYPE_P(zv) == IS_ARRAY ? Z_ARRVAL_P(zv) : NULL;
+
+    redis_sock_set_context(redis_sock, ht);
+
+    return ht ? SUCCESS : FAILURE;
 }
 
 PHP_REDIS_API int
-redis_sock_set_backoff(RedisSock *redis_sock, zval *options)
+redis_sock_set_backoff(RedisSock *redis_sock, const zval *options)
 {
     zend_string *zkey;
     zend_long val;
@@ -3570,12 +3765,12 @@ redis_sock_set_backoff(RedisSock *redis_sock, zval *options)
                 }
                 redis_sock->backoff.algorithm = val;
             } else if (zend_string_equals_literal_ci(zkey, "base")) {
-                if ((val = zval_get_long(z_ele)) < 0) {
+                if ((val = zval_get_long(z_ele)) < 0 || val > ZEND_LONG_MAX / 1000) {
                     return FAILURE;
                 }
                 redis_sock->backoff.base = val * 1000;
             } else if (zend_string_equals_literal_ci(zkey, "cap")) {
-                if ((val = zval_get_long(z_ele)) < 0) {
+                if ((val = zval_get_long(z_ele)) < 0 || val > ZEND_LONG_MAX / 1000) {
                     return FAILURE;
                 }
                 redis_sock->backoff.cap = val * 1000;
@@ -3593,9 +3788,9 @@ redis_sock_set_backoff(RedisSock *redis_sock, zval *options)
  */
 PHP_REDIS_API int redis_sock_read_multibulk_reply(INTERNAL_FUNCTION_PARAMETERS,
                                            RedisSock *redis_sock, zval *z_tab,
-                                           void *ctx)
+                                           RedisCmdCtx ctx)
 {
-    zval z_multi_result;
+    zval z_multi_result = {0};
     int numElems;
 
     if (read_mbulk_header(redis_sock, &numElems) < 0) {
@@ -3607,7 +3802,7 @@ PHP_REDIS_API int redis_sock_read_multibulk_reply(INTERNAL_FUNCTION_PARAMETERS,
     } else if (numElems < 1) {
         ZVAL_EMPTY_ARRAY(&z_multi_result);
     } else {
-        array_init_size(&z_multi_result, numElems);
+        redis_array_init_reply(&z_multi_result, numElems);
         redis_mbulk_reply_loop(redis_sock, &z_multi_result, numElems, UNSERIALIZE_ALL);
     }
 
@@ -3619,7 +3814,8 @@ PHP_REDIS_API int redis_sock_read_multibulk_reply(INTERNAL_FUNCTION_PARAMETERS,
 /* Like multibulk reply, but don't touch the values, they won't be unserialized
  * (this is used by HKEYS). */
 PHP_REDIS_API int
-redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                      zval *z_tab, RedisCmdCtx ctx)
 {
     int numElems;
 
@@ -3627,13 +3823,19 @@ redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval 
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return FAILURE;
     }
+
     zval z_multi_result;
 
     if (numElems < 1) {
         ZVAL_EMPTY_ARRAY(&z_multi_result);
     } else {
-        array_init_size(&z_multi_result, numElems); /* pre-allocate array for multi's results. */
-        redis_mbulk_reply_loop(redis_sock, &z_multi_result, numElems, UNSERIALIZE_NONE);
+        redis_array_init_reply(&z_multi_result, numElems); /* pre-allocate array for multi's results. */
+        if (redis_mbulk_reply_loop(redis_sock, &z_multi_result, numElems,
+                                   UNSERIALIZE_NONE) == FAILURE) {
+            zval_ptr_dtor_nogc(&z_multi_result);
+            REDIS_RESPONSE_ERROR(redis_sock, z_tab);
+            return FAILURE;
+        }
     }
 
     REDIS_RETURN_ZVAL(redis_sock, z_tab, z_multi_result);
@@ -3642,7 +3844,8 @@ redis_mbulk_reply_raw(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval 
 }
 
 PHP_REDIS_API int
-redis_mbulk_reply_double(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zval *z_tab, void *ctx)
+redis_mbulk_reply_double(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
+                         zval *z_tab, RedisCmdCtx ctx)
 {
     char *line;
     int i, numElems, len;
@@ -3656,9 +3859,14 @@ redis_mbulk_reply_double(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zv
     if (numElems < 1) {
         ZVAL_EMPTY_ARRAY(&z_multi_result);
     } else {
-        array_init_size(&z_multi_result, numElems);
+        redis_array_init_reply(&z_multi_result, numElems);
         for (i = 0; i < numElems; ++i) {
             if ((line = redis_sock_read(redis_sock, &len)) == NULL) {
+                if (redis_sock_read_failed(redis_sock)) {
+                    zval_ptr_dtor_nogc(&z_multi_result);
+                    REDIS_RESPONSE_ERROR(redis_sock, z_tab);
+                    return FAILURE;
+                }
                 add_next_index_bool(&z_multi_result, 0);
                 continue;
             }
@@ -3672,38 +3880,169 @@ redis_mbulk_reply_double(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, zv
     return SUCCESS;
 }
 
-PHP_REDIS_API void
+/* Bulk-string reader that materializes the body directly into a zend_string,
+ * avoiding the extra emalloc+memcpy a caller would otherwise pay to turn a
+ * raw char* reply into a PHP string. The caller must have already handled the
+ * null-bulk ($-1) case; bytes is the non-negative payload length. */
+static zend_string *
+redis_sock_read_bulk_zstr(RedisSock *redis_sock, int bytes)
+{
+    size_t offset = 0, nbytes;
+    zend_string *zstr;
+    ssize_t got;
+
+    if (bytes < 0 || bytes > INT_MAX - 2) {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        zend_throw_exception_ex(redis_exception_ce, 0,
+            "protocol error, invalid bulk length: %d", bytes);
+        return NULL;
+    }
+
+    if (-1 == redis_check_eof(redis_sock, 1, 0)) {
+        return NULL;
+    }
+
+    /* Over-allocate by two so the trailing \r\n lands in the same buffer as
+     * the body; the reported length is trimmed back to the payload below. */
+    nbytes = bytes + 2;
+    zstr = zend_string_alloc(nbytes, 0);
+
+    while (offset < nbytes) {
+        got = redis_sock_read_raw(redis_sock, ZSTR_VAL(zstr) + offset, nbytes - offset);
+        if (got <= 0)
+            break;
+
+        offset += got;
+    }
+
+    if (offset < nbytes) {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        REDIS_THROW_EXCEPTION("socket error on read socket", 0);
+        zend_string_release(zstr);
+        return NULL;
+    }
+
+    if (ZSTR_VAL(zstr)[bytes] != '\r' || ZSTR_VAL(zstr)[bytes + 1] != '\n') {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        REDIS_THROW_EXCEPTION("protocol error, bulk reply not terminated by CRLF", 0);
+        zend_string_release(zstr);
+        return NULL;
+    }
+
+    ZSTR_LEN(zstr) = bytes;
+    ZSTR_VAL(zstr)[bytes] = '\0';
+
+    return zstr;
+}
+
+/* A zend_string-returning counterpart to redis_sock_read, used by the
+ * multibulk loop so element strings can be moved into the result array with
+ * no intermediate copy. Returns NULL for null/error replies, mirroring
+ * redis_sock_read's NULL semantics. */
+static zend_string *
+redis_sock_read_zstr(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type)
+{
+    char inbuf[4096];
+    size_t len;
+
+    if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf) - 1, &len) < 0 || len < 1) {
+        return NULL;
+    }
+
+    *reply_type = inbuf[0];
+
+    switch (*reply_type) {
+        case '-':
+            redis_sock_set_err(redis_sock, inbuf + 1, len - 1);
+            redis_error_throw(redis_sock);
+            return NULL;
+        case '$':
+            {
+                char *endptr;
+                long long n;
+
+                errno = 0;
+                n = strtoll(inbuf + 1, &endptr, 10);
+                if (endptr == inbuf + 1 || errno == ERANGE || n < -1 || n > INT_MAX) {
+                    redis_sock_disconnect(redis_sock, 1, 1);
+                    return NULL;
+                }
+                if (n == -1) {
+                    return NULL;
+                }
+                return redis_sock_read_bulk_zstr(redis_sock, (int)n);
+            }
+        case '*':
+            /* For null multi-bulk replies (like timeouts from brpoplpush): */
+            if (len > 2 && memcmp(inbuf + 1, "-1", 2) == 0) {
+                return NULL;
+            }
+            if (len > 1) {
+                return zend_string_init(inbuf, len, 0);
+            }
+            REDIS_FALLTHROUGH;
+        case '+':
+        case ':':
+            /* Materialize inline values without their RESP type byte. */
+            if (len > 1) {
+                return zend_string_init(inbuf + 1, len - 1, 0);
+            }
+            REDIS_FALLTHROUGH;
+        default:
+            /* We don't know where the next reply starts */
+            redis_sock_disconnect(redis_sock, 1, 1);
+            zend_throw_exception_ex(redis_exception_ce, 0,
+                "protocol error, got '%c' as reply type byte\n",
+                inbuf[0]
+            );
+    }
+
+    return NULL;
+}
+
+PHP_REDIS_API int
 redis_mbulk_reply_loop(RedisSock *redis_sock, zval *z_tab, int count,
                        int unserialize)
 {
+    REDIS_REPLY_TYPE reply_type;
     zval z_value;
-    char *line;
-    int i, len;
+    zend_string *zstr;
+    int i;
+
+    /* When neither a serializer nor compression is active, redis_unpack just
+     * copies the bytes into a new string, so we can move our zend_string into
+     * the array directly and skip the unpack entirely. */
+    const int repack = redis_sock->serializer != REDIS_SERIALIZER_NONE ||
+                       redis_sock->compression != REDIS_COMPRESSION_NONE;
 
     for (i = 0; i < count; ++i) {
-        if ((line = redis_sock_read(redis_sock, &len)) == NULL) {
+        if ((zstr = redis_sock_read_zstr(redis_sock, &reply_type)) == NULL) {
             add_next_index_bool(z_tab, 0);
+            if (redis_sock_read_failed(redis_sock)) {
+                return FAILURE;
+            }
             continue;
         }
 
         /* We will attempt unserialization, if we're unserializing everything,
          * or if we're unserializing keys and we're on a key, or we're
          * unserializing values and we're on a value! */
-        int unwrap = (
+        const int unwrap = (
             (unserialize == UNSERIALIZE_ALL) ||
             (unserialize == UNSERIALIZE_KEYS && i % 2 == 0) ||
             (unserialize == UNSERIALIZE_VALS && i % 2 != 0)
         );
 
-        if (unwrap) {
-            redis_unpack(redis_sock, line, len, &z_value);
+        if (unwrap && repack && reply_type == TYPE_BULK) {
+            redis_unpack(redis_sock, ZSTR_VAL(zstr), ZSTR_LEN(zstr), &z_value);
+            zend_string_release(zstr);
         } else {
-            ZVAL_STRINGL_FAST(&z_value, line, len);
+            ZVAL_STR(&z_value, zstr);
         }
         zend_hash_next_index_insert_new(Z_ARRVAL_P(z_tab), &z_value);
-
-        efree(line);
     }
+
+    return SUCCESS;
 }
 
 static int
@@ -3713,7 +4052,7 @@ redis_mbulk_reply_zipped_raw_variant(RedisSock *redis_sock, zval *zret, int coun
     int keylen, i;
     zend_long lval;
     double dval;
-    long vallen;
+    long long vallen;
 
     for (i = 0; i < count; i+= 2) {
         /* Keys should always be bulk strings */
@@ -3746,7 +4085,9 @@ redis_mbulk_reply_zipped_raw_variant(RedisSock *redis_sock, zval *zret, int coun
 
             efree(val);
         } else if (type == TYPE_INT) {
-            add_assoc_long_ex(zret, key, keylen, (zend_long)vallen);
+            zval zv;
+            redis_zval_long_long(&zv, vallen);
+            add_assoc_zval_ex(zret, key, keylen, &zv);
         } else {
             add_assoc_null_ex(zret, key, keylen);
         }
@@ -3761,26 +4102,26 @@ redis_mbulk_reply_zipped_raw_variant(RedisSock *redis_sock, zval *zret, int coun
  * keys with their returned values */
 PHP_REDIS_API int
 redis_mbulk_reply_assoc(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                        zval *z_tab, void *ctx)
+                        zval *z_tab, RedisCmdCtx ctx)
 {
-    HashTable *htctx;
+    HashTable *htctx = ctx.ptr;
     int numElems;
     zval *zfield;
     char *rresp;
     int len;
 
-    htctx = ctx;
+    ZEND_ASSERT(htctx != NULL);
 
     if (read_mbulk_header(redis_sock, &numElems) < 0 ||
         zend_hash_num_elements(htctx) != numElems)
     {
-        zend_hash_destroy(htctx);
-        FREE_HASHTABLE(htctx);
         REDIS_RESPONSE_ERROR(redis_sock, z_tab);
         return FAILURE;
     }
 
-    zval z_multi_result, zunpacked;
+    zval z_multi_result, zunpacked = {0};
+
+    GC_ADDREF(htctx);
 
     ZEND_HASH_FOREACH_VAL(htctx, zfield) {
         rresp = redis_sock_read(redis_sock, &len);
@@ -3805,13 +4146,21 @@ redis_mbulk_reply_assoc(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
  * redis_sock_write
  */
 PHP_REDIS_API int
-redis_sock_write(RedisSock *redis_sock, char *cmd, size_t sz)
+redis_sock_write(RedisSock *redis_sock, const char *cmd, size_t sz)
 {
-    if (redis_check_eof(redis_sock, 0, 0) == 0 &&
-        redis_sock_write_raw(redis_sock, cmd, sz) == sz)
-    {
+    if (redis_check_eof(redis_sock, 0, 0) != 0) {
+        return -1;
+    }
+
+    if (redis_sock_write_raw(redis_sock, cmd, sz) == sz) {
         return sz;
     }
+
+    /* Buffered replies can hide a dead connection from php_stream_eof().
+     * Discard it on any failed or incomplete write.  Do not replay the command:
+     * some of it may already have been executed by the server. */
+    redis_sock_disconnect(redis_sock, 1, 1);
+    redis_sock->status = REDIS_SOCK_STATUS_FAILED;
 
     return -1;
 }
@@ -3836,6 +4185,12 @@ void
 redis_free_reply_callbacks(RedisSock *redis_sock)
 {
     if (redis_sock->reply_callback != NULL) {
+        size_t i;
+
+        for (i = 0; i < redis_sock->reply_callback_count; i++) {
+            redis_cmd_ctx_free(redis_sock->reply_callback[i].ctx);
+        }
+
         efree(redis_sock->reply_callback);
         redis_sock->reply_callback = NULL;
         redis_sock->reply_callback_count = 0;
@@ -3886,12 +4241,14 @@ PHP_REDIS_API void redis_free_socket(RedisSock *redis_sock)
     redis_sock_free_auth(redis_sock);
     redis_free_reply_callbacks(redis_sock);
     redis_sock_release_hello(&redis_sock->hello);
+    redis_sock_free_context(redis_sock);
+
     efree(redis_sock);
 }
 
 #ifdef HAVE_REDIS_LZ4
 /* Implementation of CRC8 for our LZ4 checksum value */
-static uint8_t crc8(unsigned char *input, size_t len) {
+static uint8_t crc8(const unsigned char *input, size_t len) {
     size_t i;
     uint8_t crc = 0xFF;
 
@@ -3910,7 +4267,7 @@ static uint8_t crc8(unsigned char *input, size_t len) {
 #endif
 
 PHP_REDIS_API int
-redis_compress(RedisSock *redis_sock, char **dst, size_t *dstlen, char *buf, size_t len) {
+redis_compress(const RedisSock *redis_sock, char **dst, size_t *dstlen, char *buf, size_t len) {
     switch (redis_sock->compression) {
         case REDIS_COMPRESSION_LZF:
 #ifdef HAVE_REDIS_LZF
@@ -3976,8 +4333,9 @@ redis_compress(RedisSock *redis_sock, char **dst, size_t *dstlen, char *buf, siz
                     break;
                 }
 
-                int old_len = len, lz4len, lz4bound;
-                uint8_t crc = crc8((unsigned char*)&old_len, sizeof(old_len));
+                const int old_len = len;
+                int lz4len, lz4bound;
+                const uint8_t crc = crc8((const unsigned char*)&old_len, sizeof(old_len));
                 char *lz4buf, *lz4pos;
 
                 lz4bound = LZ4_compressBound(len);
@@ -4016,8 +4374,10 @@ redis_compress(RedisSock *redis_sock, char **dst, size_t *dstlen, char *buf, siz
     return 0;
 }
 
+/* Successful decompression returns an owned, NUL-terminated buffer.  The
+ * terminator is excluded from *dstlen but required by PHP's unserializers. */
 PHP_REDIS_API int
-redis_uncompress(RedisSock *redis_sock, char **dst, size_t *dstlen, const char *src, size_t len) {
+redis_uncompress(const RedisSock *redis_sock, char **dst, size_t *dstlen, const char *src, size_t len) {
     switch (redis_sock->compression) {
         case REDIS_COMPRESSION_LZF:
 #ifdef HAVE_REDIS_LZF
@@ -4032,8 +4392,9 @@ redis_uncompress(RedisSock *redis_sock, char **dst, size_t *dstlen, const char *
                 /* Grow our buffer until we succeed or get a non E2BIG error */
                 errno = E2BIG;
                 for (i = 2; errno == E2BIG; i *= 2) {
-                    data = erealloc(data, len * i);
+                    data = safe_erealloc(data, len, i, 1);
                     if ((res = lzf_decompress(src, len, data, len * i)) > 0) {
+                        data[res] = '\0';
                         *dst = data;
                         *dstlen = res;
                         return 1;
@@ -4055,13 +4416,14 @@ redis_uncompress(RedisSock *redis_sock, char **dst, size_t *dstlen, const char *
                 if (zlen == ZSTD_CONTENTSIZE_ERROR || zlen == ZSTD_CONTENTSIZE_UNKNOWN || zlen > INT_MAX)
                     break;
 
-                data = emalloc(zlen);
+                data = emalloc(zlen + 1);
                 *dstlen = ZSTD_decompress(data, zlen, src, len);
                 if (ZSTD_isError(*dstlen) || *dstlen != zlen) {
                     efree(data);
                     break;
                 }
 
+                data[*dstlen] = '\0';
                 *dst = data;
                 return 1;
             }
@@ -4071,7 +4433,7 @@ redis_uncompress(RedisSock *redis_sock, char **dst, size_t *dstlen, const char *
 #ifdef HAVE_REDIS_LZ4
             {
                 char *data;
-                int datalen;
+                int datalen, res;
                 uint8_t lz4crc;
 
                 /* We must have at least enough bytes for our header, and can't have more than
@@ -4089,15 +4451,20 @@ redis_uncompress(RedisSock *redis_sock, char **dst, size_t *dstlen, const char *
                 memcpy(&datalen, copy, sizeof(int));
                 copy += sizeof(int); copylen -= sizeof(int);
 
+                if (datalen <= 0)
+                    break;
+
                 /* Make sure our CRC matches (TODO:  Maybe issue a docref error?) */
-                if (crc8((unsigned char*)&datalen, sizeof(datalen)) != lz4crc)
+                if (crc8((const unsigned char*)&datalen, sizeof(datalen)) != lz4crc)
                     break;
 
                 /* Finally attempt decompression */
-                data = emalloc(datalen);
-                if (LZ4_decompress_safe(copy, data, copylen, datalen) > 0) {
+                data = emalloc((size_t)datalen + 1);
+                res = LZ4_decompress_safe(copy, data, copylen, datalen);
+                if (res == datalen) {
+                    data[res] = '\0';
                     *dst = data;
-                    *dstlen = datalen;
+                    *dstlen = res;
                     return 1;
                 }
 
@@ -4132,7 +4499,7 @@ static int serialize_generic_zval(char **dst, size_t *len, zval *zsrc) {
 
 
 PHP_REDIS_API int
-redis_pack(RedisSock *redis_sock, zval *z, char **val, size_t *val_len) {
+redis_pack(const RedisSock *redis_sock, zval *z, char **val, size_t *val_len) {
     size_t tmplen;
     int tmpfree;
     char *tmp;
@@ -4156,8 +4523,21 @@ redis_pack(RedisSock *redis_sock, zval *z, char **val, size_t *val_len) {
     return tmpfree;
 }
 
+static void
+redis_unserialize_or_copy(const RedisSock *redis_sock, const char *src, size_t len,
+                          zval *zdst)
+{
+    int ret = redis_unserialize(redis_sock, src, len, zdst);
+
+    if (ret == 0) {
+        ZVAL_STRINGL_FAST(zdst, src, len);
+    } else if (ret < 0) {
+        ZVAL_FALSE(zdst);
+    }
+}
+
 PHP_REDIS_API int
-redis_unpack(RedisSock *redis_sock, const char *src, int srclen, zval *zdst) {
+redis_unpack(const RedisSock *redis_sock, const char *src, int srclen, zval *zdst) {
     zend_long lval;
     double dval;
     size_t len;
@@ -4183,29 +4563,32 @@ redis_unpack(RedisSock *redis_sock, const char *src, int srclen, zval *zdst) {
 
     /* Input string is empty */
     if (srclen == 0) {
+#ifdef HAVE_REDIS_PHPSER
+        /* A signed value is never empty, so this one failed verification */
+        if (redis_sock->serializer == REDIS_SERIALIZER_PHPSER && redis_phpser_signed()) {
+            ZVAL_FALSE(zdst);
+            return 1;
+        }
+#endif
         ZVAL_STR(zdst, ZSTR_EMPTY_ALLOC());
         return 1;
     }
 
     /* Uncompress, then unserialize */
     if (redis_uncompress(redis_sock, &buf, &len, src, srclen)) {
-        if (!redis_unserialize(redis_sock, buf, len, zdst)) {
-            ZVAL_STRINGL_FAST(zdst, buf, len);
-        }
+        redis_unserialize_or_copy(redis_sock, buf, len, zdst);
         efree(buf);
         return 1;
     }
 
-    if (!redis_unserialize(redis_sock, src, srclen, zdst)) {
-        ZVAL_STRINGL_FAST(zdst, src, srclen);
-    }
+    redis_unserialize_or_copy(redis_sock, src, srclen, zdst);
 
     return 1;
 }
 
 PHP_REDIS_API int
 
-redis_serialize(RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
+redis_serialize(const RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
 {
     php_serialize_data_t ht;
 
@@ -4213,6 +4596,9 @@ redis_serialize(RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
 #ifdef HAVE_REDIS_IGBINARY
     size_t sz;
     uint8_t *val8;
+#endif
+#ifdef HAVE_REDIS_PHPSER
+    zend_string *zstr;
 #endif
 
     *val = "";
@@ -4242,12 +4628,15 @@ redis_serialize(RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
         case REDIS_SERIALIZER_PHP:
             PHP_VAR_SERIALIZE_INIT(ht);
             php_var_serialize(&sstr, z, &ht);
+            PHP_VAR_SERIALIZE_DESTROY(ht);
 
+            if (!sstr.s) {
+                break;
+            }
             *val = estrndup(ZSTR_VAL(sstr.s), ZSTR_LEN(sstr.s));
             *val_len = ZSTR_LEN(sstr.s);
 
             smart_str_free(&sstr);
-            PHP_VAR_SERIALIZE_DESTROY(ht);
 
             return 1;
 
@@ -4270,6 +4659,19 @@ redis_serialize(RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
             }
 #endif
             break;
+        case REDIS_SERIALIZER_PHPSER:
+#ifdef HAVE_REDIS_PHPSER
+            if (phpser_api_serialize(z, REDIS_PHPSER_CONTEXT,
+                                     sizeof(REDIS_PHPSER_CONTEXT) - 1,
+                                     &zstr) == PHPSER_API_OK)
+            {
+                *val = estrndup(ZSTR_VAL(zstr), ZSTR_LEN(zstr));
+                *val_len = ZSTR_LEN(zstr);
+                zend_string_release(zstr);
+                return 1;
+            }
+#endif
+            break;
         case REDIS_SERIALIZER_JSON:
 #ifdef HAVE_REDIS_JSON
             php_json_encode(&sstr, z, PHP_JSON_OBJECT_AS_ARRAY);
@@ -4279,14 +4681,15 @@ redis_serialize(RedisSock *redis_sock, zval *z, char **val, size_t *val_len)
             return 1;
 #endif
             break;
-        EMPTY_SWITCH_DEFAULT_CASE()
+        default:
+            ZEND_UNREACHABLE();
     }
 
     return 0;
 }
 
 PHP_REDIS_API int
-redis_unserialize(RedisSock* redis_sock, const char *val, int val_len,
+redis_unserialize(const RedisSock *redis_sock, const char *val, int val_len,
                   zval *z_ret)
 {
 
@@ -4300,9 +4703,14 @@ redis_unserialize(RedisSock* redis_sock, const char *val, int val_len,
         case REDIS_SERIALIZER_PHP:
             PHP_VAR_UNSERIALIZE_INIT(var_hash);
 
+            /* A failed parse can leave a partially built value behind */
+            ZVAL_UNDEF(z_ret);
             ret = php_var_unserialize(z_ret, (const unsigned char **)&val,
                                       (const unsigned char *)val + val_len,
                                        &var_hash);
+            if (!ret) {
+                zval_ptr_dtor(z_ret);
+            }
 
             PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
             break;
@@ -4338,7 +4746,20 @@ redis_unserialize(RedisSock* redis_sock, const char *val, int val_len,
                 break;
             }
 
-            ret = !igbinary_unserialize((const uint8_t *)val, (size_t)val_len, z_ret);
+            ret = !igbinary_unserialize((const uint8_t *)val, val_len, z_ret);
+#endif
+            break;
+        case REDIS_SERIALIZER_PHPSER:
+#ifdef HAVE_REDIS_PHPSER
+            if (phpser_api_unserialize(val, val_len, REDIS_PHPSER_CONTEXT,
+                                       sizeof(REDIS_PHPSER_CONTEXT) - 1,
+                                       z_ret) == PHPSER_API_OK)
+            {
+                ret = 1;
+            } else if (redis_phpser_signed()) {
+                /* The raw bytes are what the signature exists to reject */
+                ret = -1;
+            }
 #endif
             break;
         case REDIS_SERIALIZER_JSON:
@@ -4346,70 +4767,44 @@ redis_unserialize(RedisSock* redis_sock, const char *val, int val_len,
             ret = !php_json_decode(z_ret, (char *)val, val_len, 1, PHP_JSON_PARSER_DEFAULT_DEPTH);
 #endif
             break;
-        EMPTY_SWITCH_DEFAULT_CASE()
+        default:
+            ZEND_UNREACHABLE();
     }
 
     return ret;
 }
 
 PHP_REDIS_API int
-redis_key_prefix(RedisSock *redis_sock, char **key, size_t *key_len) {
-    int ret_len;
+redis_key_prefix(const RedisSock *redis_sock, char **key, size_t *key_len) {
+    size_t ret_len;
     char *ret;
 
     if (redis_sock->prefix == NULL) {
         return 0;
     }
 
-    ret_len = ZSTR_LEN(redis_sock->prefix) + *key_len;
-    ret = ecalloc(1 + ret_len, 1);
+    /* A present prefix, even an empty one, returns an owned buffer. */
+    ret_len = redis_concat_length(ZSTR_LEN(redis_sock->prefix), *key_len);
+    ret = emalloc(ret_len + 1);
     memcpy(ret, ZSTR_VAL(redis_sock->prefix), ZSTR_LEN(redis_sock->prefix));
-    memcpy(ret + ZSTR_LEN(redis_sock->prefix), *key, *key_len);
+    if (*key_len) {
+        memcpy(ret + ZSTR_LEN(redis_sock->prefix), *key, *key_len);
+    }
+    ret[ret_len] = '\0';
 
     *key = ret;
     *key_len = ret_len;
     return 1;
 }
 
-/* This is very similar to PHP >= 7.4 zend_string_concat2 only we are taking
- * two zend_string arguments rather than two char*, size_t pairs */
-static zend_string *redis_zstr_concat(zend_string *prefix, zend_string *suffix) {
-    zend_string *res;
-    size_t len;
-
-    ZEND_ASSERT(prefix != NULL && suffix != NULL);
-
-    len = ZSTR_LEN(prefix) + ZSTR_LEN(suffix);
-    res = zend_string_alloc(len, 0);
-
-    memcpy(ZSTR_VAL(res), ZSTR_VAL(prefix), ZSTR_LEN(prefix));
-    memcpy(ZSTR_VAL(res) + ZSTR_LEN(prefix), ZSTR_VAL(suffix), ZSTR_LEN(suffix));
-    ZSTR_VAL(res)[len] = '\0';
-
-    return res;
-}
-
 PHP_REDIS_API zend_string *
-redis_key_prefix_zval(RedisSock *redis_sock, zval *zv) {
-    zend_string *zstr, *dup;
-
-    zstr = zval_get_string(zv);
-    if (redis_sock->prefix == NULL)
-        return zstr;
-
-    dup = redis_zstr_concat(redis_sock->prefix, zstr);
-
-    zend_string_release(zstr);
-
-    return dup;
-}
-
-PHP_REDIS_API zend_string *
-redis_key_prefix_zstr(RedisSock *redis_sock, zend_string *key) {
+redis_key_prefix_zstr(const RedisSock *redis_sock, zend_string *key) {
     if (redis_sock->prefix == NULL)
         return zend_string_copy(key);
 
-    return redis_zstr_concat(redis_sock->prefix, key);
+    return redis_string_concat2(ZSTR_VAL(redis_sock->prefix),
+                                ZSTR_LEN(redis_sock->prefix),
+                                ZSTR_VAL(key), ZSTR_LEN(key));
 }
 
 /*
@@ -4423,7 +4818,8 @@ redis_sock_gets(RedisSock *redis_sock, char *buf, int buf_size, size_t *line_siz
         return -1;
     }
 
-    if(redis_sock_get_line(redis_sock, buf, buf_size, line_size) == NULL) {
+    if (redis_sock_gets_silent(redis_sock, buf, buf_size, line_size) == FAILURE)
+    {
         if (redis_sock->port < 0) {
             snprintf(buf, buf_size, "read error on connection to %s", ZSTR_VAL(redis_sock->host));
         } else {
@@ -4437,17 +4833,21 @@ redis_sock_gets(RedisSock *redis_sock, char *buf, int buf_size, size_t *line_siz
         return FAILURE;
     }
 
-    /* We don't need \r\n */
-    *line_size-=2;
-    buf[*line_size]='\0';
-
     /* Success! */
     return 0;
 }
 
+/* We've stopped partway through a reply, so the connection can't be reused */
+PHP_REDIS_API void
+redis_reply_depth_exceeded(RedisSock *redis_sock)
+{
+    redis_sock_disconnect(redis_sock, 1, 1);
+    REDIS_THROW_EXCEPTION("protocol error, reply nesting depth exceeded", 0);
+}
+
 PHP_REDIS_API int
 redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
-                      long *reply_info)
+                      long long *reply_info)
 {
     size_t nread;
 
@@ -4460,6 +4860,8 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
 
     // Attempt to read the reply-type byte
     if((*reply_type = redis_sock_getc(redis_sock)) == EOF) {
+        /* On a timeout the reply may still arrive and be read by the next command */
+        redis_sock_disconnect(redis_sock, 1, 1);
         REDIS_THROW_EXCEPTION( "socket error on read socket", 0);
         return -1;
     }
@@ -4472,13 +4874,37 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
         // Buffer to hold size information
         char inbuf[255];
 
-        /* Read up to our newline */
-        if (redis_sock_get_line(redis_sock, inbuf, sizeof(inbuf), &nread) == NULL) {
+        /* Read up to our newline, failing if the line isn't terminated
+         * with \r\n (e.g. a read timeout in the middle of the line) */
+        if (redis_sock_gets(redis_sock, inbuf, sizeof(inbuf), &nread) < 0) {
             return -1;
         }
 
         /* Set our size response */
-        *reply_info = atol(inbuf);
+        {
+            char *endptr;
+
+            errno = 0;
+            *reply_info = strtoll(inbuf, &endptr, 10);
+            if (endptr == inbuf || endptr != inbuf + nread || errno == ERANGE ||
+                (inbuf[0] != '+' && inbuf[0] != '-' &&
+                 (inbuf[0] < '0' || inbuf[0] > '9')))
+            {
+                redis_sock_disconnect(redis_sock, 1, 1);
+                REDIS_THROW_EXCEPTION("protocol error, invalid integer or reply length", 0);
+                return -1;
+            }
+        }
+
+        /* Validate lengths before callers narrow them to int or allocate. */
+        if ((*reply_type == TYPE_BULK && (*reply_info < -1 || *reply_info > INT_MAX - 2)) ||
+            (*reply_type == TYPE_MULTIBULK && (*reply_info < -1 || *reply_info > INT_MAX)))
+        {
+            redis_sock_disconnect(redis_sock, 1, 1);
+            zend_throw_exception_ex(redis_exception_ce, 0,
+                "protocol error, invalid reply length");
+            return -1;
+        }
     } else {
         /* Always initialize to prevent UB */
         *reply_info = 0;
@@ -4499,8 +4925,11 @@ redis_read_variant_line(RedisSock *redis_sock, REDIS_REPLY_TYPE reply_type,
     char inbuf[4096];
     size_t len;
 
-    /* Attempt to read our single line reply */
+    /* Attempt to read our single line reply.  Make sure z_ret is always
+     * initialized, as callers will copy it into return_value or append it
+     * to an array even on failure. */
     if(redis_sock_gets(redis_sock, inbuf, sizeof(inbuf), &len) < 0) {
+        ZVAL_FALSE(z_ret);
         return -1;
     }
 
@@ -4519,29 +4948,42 @@ redis_read_variant_line(RedisSock *redis_sock, REDIS_REPLY_TYPE reply_type,
 }
 
 PHP_REDIS_API int
-redis_read_variant_bulk(RedisSock *redis_sock, int size, zval *z_ret
+redis_read_variant_bulk(RedisSock *redis_sock, long size, zval *z_ret
                        )
 {
+    int bytes;
+
+    if (size < -1 || size > INT_MAX - 2) {
+        redis_sock_disconnect(redis_sock, 1, 1);
+        zend_throw_exception_ex(redis_exception_ce, 0,
+            "protocol error, invalid bulk length: %ld", size);
+        ZVAL_FALSE(z_ret);
+        return -1;
+    }
+
+    bytes = size;
+
     // Attempt to read the bulk reply
-    char *bulk_resp = redis_sock_read_bulk_reply(redis_sock, size);
+    char *bulk_resp = redis_sock_read_bulk_reply(redis_sock, bytes);
 
     /* Set our reply to FALSE on failure, and the string on success */
     if(bulk_resp == NULL) {
         ZVAL_FALSE(z_ret);
         return -1;
     }
-    ZVAL_STRINGL(z_ret, bulk_resp, size);
+    ZVAL_STRINGL(z_ret, bulk_resp, bytes);
     efree(bulk_resp);
     return 0;
 }
 
-PHP_REDIS_API int
-redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int status_strings,
-                               zval *z_ret)
+static int
+redis_read_multibulk_depth(RedisSock *redis_sock, long long elements, int status_strings,
+                           zval *z_ret, int depth)
 {
-    long reply_info;
+    long long reply_info;
     REDIS_REPLY_TYPE reply_type;
     zval z_subelem;
+    int res;
 
     // Iterate while we have elements
     while(elements > 0) {
@@ -4563,8 +5005,8 @@ redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int st
                 add_next_index_zval(z_ret, &z_subelem);
                 break;
             case TYPE_INT:
-                // Add our long value
-                add_next_index_long(z_ret, reply_info);
+                redis_zval_long_long(&z_subelem, reply_info);
+                add_next_index_zval(z_ret, &z_subelem);
                 break;
             case TYPE_BULK:
                 // Init a zval for our bulk response, read and add it
@@ -4575,11 +5017,17 @@ redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int st
                 if (reply_info < 0 && redis_sock->null_mbulk_as_null) {
                     add_next_index_null(z_ret);
                 } else {
-                    array_init(&z_subelem);
-                    if (reply_info > 0) {
-                        redis_read_multibulk_recursive(redis_sock, reply_info, status_strings, &z_subelem);
+                    if (depth >= REDIS_REPLY_MAX_DEPTH) {
+                        redis_reply_depth_exceeded(redis_sock);
+                        return FAILURE;
                     }
+                    redis_array_init_reply(&z_subelem, reply_info);
+                    res = redis_read_multibulk_depth(redis_sock, reply_info, status_strings,
+                                                     &z_subelem, depth + 1);
                     add_next_index_zval(z_ret, &z_subelem);
+                    if (res != SUCCESS) {
+                        return FAILURE;
+                    }
                 }
                 break;
             default:
@@ -4594,15 +5042,23 @@ redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int st
     return SUCCESS;
 }
 
+PHP_REDIS_API int
+redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int status_strings,
+                               zval *z_ret)
+{
+    return redis_read_multibulk_depth(redis_sock, elements, status_strings, z_ret, 1);
+}
+
 static int
 variant_reply_generic(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
                       int status_strings, int null_mbulk_as_null,
-                      zval *z_tab, void *ctx)
+                      zval *z_tab, RedisCmdCtx ctx)
 {
     // Reply type, and reply size vars
     REDIS_REPLY_TYPE reply_type;
-    long reply_info;
-    zval z_ret;
+    long long reply_info;
+    zval z_ret = {0};
+    int res = SUCCESS;
 
     // Attempt to read our header
     if(redis_read_reply_type(redis_sock,&reply_type,&reply_info) < 0) {
@@ -4613,23 +5069,23 @@ variant_reply_generic(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     switch(reply_type) {
         case TYPE_ERR:
         case TYPE_LINE:
-            redis_read_variant_line(redis_sock, reply_type, status_strings, &z_ret);
+            res = redis_read_variant_line(redis_sock, reply_type, status_strings, &z_ret);
             break;
         case TYPE_INT:
-            ZVAL_LONG(&z_ret, reply_info);
+            redis_zval_long_long(&z_ret, reply_info);
             break;
         case TYPE_BULK:
-            redis_read_variant_bulk(redis_sock, reply_info, &z_ret);
+            res = redis_read_variant_bulk(redis_sock, reply_info, &z_ret);
             break;
         case TYPE_MULTIBULK:
             if (reply_info > -1) {
-                array_init(&z_ret);
-                redis_read_multibulk_recursive(redis_sock, reply_info, status_strings, &z_ret);
+                redis_array_init_reply(&z_ret, reply_info);
+                res = redis_read_multibulk_recursive(redis_sock, reply_info, status_strings, &z_ret);
             } else {
                 if (null_mbulk_as_null) {
                     ZVAL_NULL(&z_ret);
                 } else {
-                    array_init(&z_ret);
+                    ZVAL_EMPTY_ARRAY(&z_ret);
                 }
             }
             break;
@@ -4641,13 +5097,13 @@ variant_reply_generic(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
 
     REDIS_RETURN_ZVAL(redis_sock, z_tab, z_ret);
 
-    /* Success */
-    return 0;
+    return res < 0 ? FAILURE : SUCCESS;
 }
 
 PHP_REDIS_API int
-redis_read_raw_variant_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                             zval *z_tab, void *ctx)
+redis_read_raw_variant_reply(INTERNAL_FUNCTION_PARAMETERS,
+                             RedisSock *redis_sock, zval *z_tab,
+                             RedisCmdCtx ctx)
 {
     return variant_reply_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
                                  redis_sock->reply_literal,
@@ -4657,17 +5113,19 @@ redis_read_raw_variant_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock
 
 PHP_REDIS_API int
 redis_read_variant_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                         zval *z_tab, void *ctx)
+                         zval *z_tab, RedisCmdCtx ctx)
 {
-    return variant_reply_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, 0,
+    return variant_reply_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                 ctx.mode == REDIS_CTX_VARIANT_STRINGS,
                                  redis_sock->null_mbulk_as_null, z_tab, ctx);
 }
 
 PHP_REDIS_API int
 redis_read_variant_reply_strings(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
-                                 zval *z_tab, void *ctx)
+                                 zval *z_tab, RedisCmdCtx ctx)
 {
-    return variant_reply_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock, 1, 0, z_tab, ctx);
+    return variant_reply_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, redis_sock,
+                                 1, 0, z_tab, ctx);
 }
 
 /* The user may wish to send us something like [NULL, 'password'] or
@@ -4684,7 +5142,7 @@ static int redisTrySetAuthArg(zend_string **dst, zval *zsrc) {
 PHP_REDIS_API
 int redis_extract_auth_info(zval *ztest, zend_string **user, zend_string **pass) {
     zval *zv;
-    HashTable *ht;
+    const HashTable *ht;
     int num;
 
     /* Null out user and password */
@@ -4741,17 +5199,17 @@ int redis_extract_auth_info(zval *ztest, zend_string **user, zend_string **pass)
 PHP_REDIS_API void redis_with_metadata(zval *zdst, zval *zsrc, zend_long length) {
     zval z_sub;
 
-    array_init(zdst);
+    array_init_size(zdst, 2);
     add_next_index_zval(zdst, zsrc);
 
-    array_init(&z_sub);
+    array_init_size(&z_sub, 1);
     add_assoc_long_ex(&z_sub, ZEND_STRL("length"), length);
     add_next_index_zval(zdst, &z_sub);
 }
 
 /* Helper methods to extract configuration settings from a hash table */
 
-zval *redis_hash_str_find_type(HashTable *ht, const char *key, int keylen, int type) {
+zval *redis_hash_str_find_type(const HashTable *ht, const char *key, int keylen, int type) {
     zval *zv = zend_hash_str_find(ht, key, keylen);
     if (zv == NULL || Z_TYPE_P(zv) != type)
         return NULL;
@@ -4759,7 +5217,7 @@ zval *redis_hash_str_find_type(HashTable *ht, const char *key, int keylen, int t
     return zv;
 }
 
-void redis_conf_double(HashTable *ht, const char *key, int keylen, double *dval) {
+void redis_conf_double(const HashTable *ht, const char *key, int keylen, double *dval) {
     zval *zv = zend_hash_str_find(ht, key, keylen);
     if (zv == NULL)
         return;
@@ -4767,7 +5225,7 @@ void redis_conf_double(HashTable *ht, const char *key, int keylen, double *dval)
     *dval = zval_get_double(zv);
 }
 
-void redis_conf_bool(HashTable *ht, const char *key, int keylen, int *ival) {
+void redis_conf_bool(const HashTable *ht, const char *key, int keylen, int *ival) {
     zend_string *zstr = NULL;
 
     redis_conf_string(ht, key, keylen, &zstr);
@@ -4781,7 +5239,7 @@ void redis_conf_bool(HashTable *ht, const char *key, int keylen, int *ival) {
     zend_string_release(zstr);
 }
 
-void redis_conf_zend_bool(HashTable *ht, const char *key, int keylen, zend_bool *bval) {
+void redis_conf_zend_bool(const HashTable *ht, const char *key, int keylen, zend_bool *bval) {
     zval *zv = zend_hash_str_find(ht, key, keylen);
     if (zv == NULL)
         return;
@@ -4789,7 +5247,7 @@ void redis_conf_zend_bool(HashTable *ht, const char *key, int keylen, zend_bool 
     *bval = zend_is_true(zv);
 }
 
-void redis_conf_long(HashTable *ht, const char *key, int keylen, zend_long *lval) {
+void redis_conf_long(const HashTable *ht, const char *key, int keylen, zend_long *lval) {
     zval *zv = zend_hash_str_find(ht, key, keylen);
     if (zv == NULL)
         return;
@@ -4797,7 +5255,7 @@ void redis_conf_long(HashTable *ht, const char *key, int keylen, zend_long *lval
     *lval = zval_get_long(zv);
 }
 
-void redis_conf_int(HashTable *ht, const char *key, int keylen, int *ival) {
+void redis_conf_int(const HashTable *ht, const char *key, int keylen, int *ival) {
     zval *zv = zend_hash_str_find(ht, key, keylen);
     if (zv == NULL)
         return;
@@ -4805,7 +5263,7 @@ void redis_conf_int(HashTable *ht, const char *key, int keylen, int *ival) {
     *ival = zval_get_long(zv);
 }
 
-void redis_conf_string(HashTable *ht, const char *key, size_t keylen,
+void redis_conf_string(const HashTable *ht, const char *key, size_t keylen,
                        zend_string **sval)
 {
     zval *zv = zend_hash_str_find(ht, key, keylen);
@@ -4825,7 +5283,7 @@ void redis_conf_zval(HashTable *ht, const char *key, size_t keylen, zval *zret,
     ZVAL_ZVAL(zret, zv, copy, dtor);
 }
 
-void redis_conf_auth(HashTable *ht, const char *key, size_t keylen,
+void redis_conf_auth(const HashTable *ht, const char *key, size_t keylen,
                      zend_string **user, zend_string **pass)
 {
     zval *zv = zend_hash_str_find(ht, key, keylen);
@@ -4859,9 +5317,7 @@ void redisSetScanCursor(zval *zv, uint64_t cursor) {
 /* Get a Redis SCAN cursor value out of a zval.  These are always taken as a
  * reference argument that that must be `null`, `int`, or `string`.  */
 uint64_t redisGetScanCursor(zval *zv, zend_bool *was_zero) {
-    ZEND_ASSERT(zv != NULL && (Z_TYPE_P(zv) == IS_LONG ||
-                               Z_TYPE_P(zv) == IS_STRING ||
-                               Z_TYPE_P(zv) == IS_NULL));
+    ZEND_ASSERT(zv != NULL);
 
     if (Z_TYPE_P(zv) == IS_NULL) {
         convert_to_long(zv);
@@ -4870,10 +5326,14 @@ uint64_t redisGetScanCursor(zval *zv, zend_bool *was_zero) {
     } else if (Z_TYPE_P(zv) == IS_STRING) {
         *was_zero = Z_STRLEN_P(zv) == 1 && Z_STRVAL_P(zv)[0] == '0';
         return strtoull(Z_STRVAL_P(zv), NULL, 10);
-    } else {
+    } else if (Z_TYPE_P(zv) == IS_LONG) {
         *was_zero = Z_LVAL_P(zv) == 0;
         return Z_LVAL_P(zv);
     }
+
+    zend_type_error("Scan cursor must be of type int|string|null, %s given", zend_zval_type_name(zv));
+    *was_zero = 0;
+    return 0;
 }
 
 /* vim: set tabstop=4 softtabstop=4 expandtab shiftwidth=4: */

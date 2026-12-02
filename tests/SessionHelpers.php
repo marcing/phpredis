@@ -5,6 +5,8 @@ namespace SessionHelpers;
 class PhpSpawner {
     protected static function appendPhpArgs(string $php): string {
         $modules   = shell_exec("$php --no-php-ini -m");
+        if ( ! is_string($modules))
+            throw new \RuntimeException('Unable to query PHP extensions');
 
         /* Determine if we need to specifically add extensions */
         $extensions = array_filter(
@@ -53,7 +55,8 @@ class PhpSpawner {
             }
         }
 
-        return $cmd . ' ' . __DIR__ . '/' . $script . ' ';
+        // Keep diagnostics out of session data and prevent "headers already sent" errors.
+        return $cmd . ' -ddisplay_errors=stderr ' . __DIR__ . '/' . $script . ' ';
     }
 }
 
@@ -77,6 +80,8 @@ class Runner {
         'data' => '',
         'lifetime' => 1440,
         'compression' => 'none',
+        'strict-mode' => false,
+        'early-refresh' => false,
     ];
 
     private $prefix = NULL;
@@ -138,7 +143,7 @@ class Runner {
         return $this->set('id', $id);
     }
 
-    public function sleep(int $sleep): self {
+    public function sleep(float $sleep): self {
         return $this->set('sleep', $sleep);
     }
 
@@ -174,6 +179,14 @@ class Runner {
         return $this->set('compression', $compression);
     }
 
+    public function strictMode(bool $enabled): self {
+        return $this->set('strict-mode', $enabled);
+    }
+
+    public function earlyRefresh(bool $enabled): self {
+        return $this->set('early-refresh', $enabled);
+    }
+
     protected function validateArgs(array $required) {
         foreach ($required as $req) {
             if ( ! isset($this->args[$req]) || $this->args[$req] === null)
@@ -203,16 +216,24 @@ class Runner {
      *
      * @return bool
      */
-    public function waitForLockKey($redis, $max_wait_sec) {
+    private function waitForLockKeyState($redis, bool $exists, $max_wait_sec) {
         $now = microtime(true);
 
         do {
-            if ($redis->exists($this->getSessionLockKey()))
+            if ((bool)$redis->exists($this->getSessionLockKey()) === $exists)
                 return true;
             usleep(10000);
         } while (microtime(true) <= $now + $max_wait_sec);
 
         return false;
+    }
+
+    public function waitForLockKey($redis, $max_wait_sec) {
+        return $this->waitForLockKeyState($redis, true, $max_wait_sec);
+    }
+
+    public function waitForLockRelease($redis, $max_wait_sec) {
+        return $this->waitForLockKeyState($redis, false, $max_wait_sec);
     }
 
     private function appendCmdArgs(array $args): string {
@@ -241,8 +262,7 @@ class Runner {
     }
 
     public function output(?int $timeout = NULL): ?string {
-        if ($this->output) {
-            var_dump("early return");
+        if ($this->output !== NULL) {
             return $this->output;
         }
 
@@ -329,7 +349,7 @@ class Runner {
         if ($exit_code != 0)
             return false;
 
-        return $output[0];
+        return $output[0] ?? false;
     }
 
     private function getDataCmd(?int $lifetime): string {
@@ -353,6 +373,6 @@ class Runner {
             return implode("\n", $output);
         }
 
-        return $output[0];
+        return $output[0] ?? '';
     }
 }

@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 2a50f02b4f62d96a18ec122fec35bd6e03bf735a */
+ * Stub hash: f0584c706e0abd0c72959f06be241a7f89efe33a */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_RedisArray___call, 0, 2, IS_MIXED, 0)
 	ZEND_ARG_TYPE_INFO(0, function_name, IS_STRING, 0)
@@ -182,10 +182,20 @@ static zend_class_entry *register_class_RedisArray(void)
 
 	INIT_CLASS_ENTRY(ce, "RedisArray", class_RedisArray_methods);
 #if (PHP_VERSION_ID >= 80400)
-	class_entry = zend_register_internal_class_with_flags(&ce, NULL, 0);
+	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_NOT_SERIALIZABLE);
 #else
 	class_entry = zend_register_internal_class_ex(&ce, NULL);
+#if (PHP_VERSION_ID >= 80100)
+	class_entry->ce_flags |= ZEND_ACC_NOT_SERIALIZABLE;
+#elif (PHP_VERSION_ID >= 80000)
+	class_entry->ce_flags |= 0;
 #endif
+#endif
+
+
+	zend_string *attribute_name_SensitiveParameter_func___construct_arg1_0 = zend_string_init_interned("SensitiveParameter", sizeof("SensitiveParameter") - 1, 1);
+	zend_add_parameter_attribute(zend_hash_str_find_ptr(&class_entry->function_table, "__construct", sizeof("__construct") - 1), 1, attribute_name_SensitiveParameter_func___construct_arg1_0, 0);
+	zend_string_release(attribute_name_SensitiveParameter_func___construct_arg1_0);
 
 	return class_entry;
 }
