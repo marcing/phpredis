@@ -1937,9 +1937,667 @@ class Redis_Cluster_Test extends Redis_Test {
         $this->redis->setOption(Redis::OPT_NULL_MULTIBULK_AS_NULL, false);
     }
 
+    /* A client constructed with $lazy_connect, otherwise like newInstance() */
+    private function newLazyInstance(?array $seeds = null, bool $persistent = false) {
+        $class = $this->getRedisClusterClass();
+        return new $class(NULL, $seeds ?? self::$seeds, 30, 30, $persistent,
+                          $this->getAuth(), NULL, true);
+    }
+
+    /* Direct connections to every seed, to count what a client asks of them */
+    private function connectToSeeds(): array {
+        $nodes = [];
+        foreach (self::$seeds as $seed) {
+            $pos = strrpos($seed, ':');
+            $nodes[] = $this->connectToNode([substr($seed, 0, $pos), (int)substr($seed, $pos + 1)]);
+        }
+
+        return $nodes;
+    }
+
+    /* How often the passed nodes have been asked for the slot map */
+    private function slotMapRequests(array $nodes): int {
+        $count = 0;
+
+        foreach ($nodes as $node) {
+            foreach ($node->info('commandstats') as $name => $stats) {
+                if (preg_match('/^cmdstat_cluster(\||$)/', $name) &&
+                    preg_match('/calls=(\d+)/', $stats, $match))
+                {
+                    $count += (int)$match[1];
+                }
+            }
+        }
+
+        return $count;
+    }
+
+    /* How many connections the passed nodes have accepted */
+    private function acceptedConnections(array $nodes): int {
+        $count = 0;
+
+        foreach ($nodes as $node) {
+            $count += (int)$node->info('stats')['total_connections_received'];
+        }
+
+        return $count;
+    }
+
+    /* How many commands the passed nodes have run, leaving out the INFO this
+     * count is made with and what a replica sends its primary */
+    private function commandsRun(array $nodes): int {
+        $skip = ['cmdstat_info', 'cmdstat_ping', 'cmdstat_replconf', 'cmdstat_psync', 'cmdstat_sync'];
+        $count = 0;
+
+        foreach ($nodes as $node) {
+            foreach ($node->info('commandstats') as $name => $stats) {
+                $pos = strpos((string)$stats, 'calls=');
+                if ($pos !== false && ! in_array($name, $skip))
+                    $count += (int)substr($stats, $pos + 6);
+            }
+        }
+
+        return $count;
+    }
+
+    /* Whether every replica among the passed nodes follows its primary.  One
+     * that cannot keeps connecting to it, and has none of its keys. */
+    private function replicasInSync(array $nodes): bool {
+        foreach ($nodes as $node) {
+            $info = $node->info('replication');
+            if (($info['role'] ?? '') != 'master' && ($info['master_link_status'] ?? '') != 'up')
+                return false;
+        }
+
+        return true;
+    }
+
+    /* Runs $test with the slot cache off and direct connections to the seeds */
+    private function withSeedCounters(callable $test, int $cache = 0): void {
+        $prev = ini_get('redis.clusters.cache_slots');
+        $nodes = $this->connectToSeeds();
+
+        try {
+            ini_set('redis.clusters.cache_slots', $cache);
+            $test($nodes);
+        } finally {
+            ini_set('redis.clusters.cache_slots', $prev);
+            foreach ($nodes as $node)
+                $node->close();
+        }
+    }
+
+    /* RedisCluster methods that work without the cluster, so a lazy client
+     * must not map its keyspace for them. */
+    private function lazyOfflineCalls(): array {
+        return [
+            '_compress' => ['value'],
+            '_digest' => ['value'],
+            '_pack' => ['value'],
+            '_prefix' => ['key'],
+            '_redir' => [],
+            '_serialize' => ['value'],
+            '_uncompress' => ['value'],
+            '_unpack' => ['value'],
+            '_unserialize' => ['s:5:"value";'],
+            'clearlasterror' => [],
+            'cleartransferredbytes' => [],
+            'close' => [],
+            'discard' => [],
+            'exec' => [],
+            'getlasterror' => [],
+            'getmode' => [],
+            'getoption' => [Redis::OPT_READ_TIMEOUT],
+            'gettransferredbytes' => [],
+            'multi' => [],
+            'setoption' => [Redis::OPT_READ_TIMEOUT, 30],
+            'unwatch' => [],
+        ];
+    }
+
+    /* Methods the reflection test does not call: the constructor and
+     * destructor, and commands that block or change the server for the rest
+     * of the suite.  Each of those commands names a key or a node. */
+    private function lazyUncalledMethods(): array {
+        return [
+            '__construct', '__destruct',
+            'subscribe', 'psubscribe', 'ssubscribe',
+            'unsubscribe', 'punsubscribe', 'sunsubscribe',
+            'flushall', 'flushdb', 'save', 'bgsave', 'bgrewriteaof',
+        ];
+    }
+
+    /* Arguments for methods the generic ones below do not suit */
+    private function lazyCallArgs(string $name): ?array {
+        $args = [
+            'bless' => ['SCAN', NULL, 'NO-EVICT', NULL, '{lazy}:key'],
+            'blmove' => ['{lazy}:list', '{lazy}:other', 'LEFT', 'RIGHT', 0.01],
+            'blmovem' => ['{lazy}:list', '{lazy}:other', 'LEFT', 'RIGHT', 0.01],
+            'blmpop' => [0.01, ['{lazy}:list'], 'LEFT'],
+            'blpop' => ['{lazy}:list', 0.01],
+            'brpop' => ['{lazy}:list', 0.01],
+            'bzmpop' => [0.01, ['{lazy}:zset'], 'MIN'],
+            'bzpopmax' => ['{lazy}:zset', 0.01],
+            'bzpopmin' => ['{lazy}:zset', 0.01],
+            'eval' => ['return 1', ['{lazy}:key'], 1],
+            'eval_ro' => ['return 1', ['{lazy}:key'], 1],
+            'evalsha' => [sha1('return 1'), ['{lazy}:key'], 1],
+            'evalsha_ro' => [sha1('return 1'), ['{lazy}:key'], 1],
+            'fcall' => ['lazyfunc', ['{lazy}:key']],
+            'fcall_ro' => ['lazyfunc', ['{lazy}:key']],
+            'geosearch' => ['{lazy}:geo', [0, 0], 1, 'km'],
+            'geosearchstore' => ['{lazy}:other', '{lazy}:geo', [0, 0], 1, 'km'],
+            'himport' => ['PREPARE', '{lazy}:hash', 'fieldset', ['field']],
+            'linsert' => ['{lazy}:list', 'BEFORE', 'pivot', 'value'],
+            'lmove' => ['{lazy}:list', '{lazy}:other', 'LEFT', 'RIGHT'],
+            'lmovem' => ['{lazy}:list', '{lazy}:other', 'LEFT', 'RIGHT'],
+            'lmpop' => [['{lazy}:list'], 'LEFT'],
+            'mset' => [['{lazy}:key' => 'value']],
+            'msetex' => [['{lazy}:key' => 'value'], 60],
+            'msetnx' => [['{lazy}:key' => 'value']],
+            'object' => ['encoding', '{lazy}:key'],
+            'rpush' => ['{lazy}:list', 'value'],
+            'script' => ['{lazy}:key', 'exists', sha1('nothing')],
+            'xgroup' => ['CREATE', '{lazy}:stream', 'group', '$', true],
+            'zadd' => ['{lazy}:zset', 1, 'member'],
+            'zlexcount' => ['{lazy}:zset', '-', '+'],
+            'zmpop' => [['{lazy}:zset'], 'MIN'],
+            'zrangebylex' => ['{lazy}:zset', '-', '+'],
+            'zremrangebylex' => ['{lazy}:zset', '-', '+'],
+            'zremrangebyrank' => ['{lazy}:zset', 0, 1],
+            'zrevrange' => ['{lazy}:zset', 0, -1],
+            'zrevrangebylex' => ['{lazy}:zset', '+', '-'],
+        ];
+
+        return $args[$name] ?? NULL;
+    }
+
+    /* One plausible value per required parameter, every key in one slot */
+    private function lazyGenericArgs(ReflectionMethod $method): array {
+        $args = [];
+
+        foreach ($method->getParameters() as $param) {
+            if ($param->isOptional())
+                break;
+
+            $type = $param->getType();
+            if ($type instanceof ReflectionNamedType) {
+                $names = [$type->getName()];
+            } else if ($type !== NULL) {
+                $names = array_map(function ($t) { return $t->getName(); }, $type->getTypes());
+            } else {
+                $names = ['string'];
+            }
+
+            if ($param->isPassedByReference()) {
+                $args[] = NULL;
+            } else if (in_array('string', $names) || in_array('mixed', $names)) {
+                $args[] = '{lazy}:' . $param->getName();
+            } else if (in_array('array', $names)) {
+                $args[] = ['{lazy}:' . $param->getName()];
+            } else if (in_array('int', $names) || in_array('float', $names)) {
+                $args[] = 1;
+            } else if (in_array('bool', $names)) {
+                $args[] = false;
+            } else {
+                $args[] = NULL;
+            }
+        }
+
+        return $args;
+    }
+
+    /* Calls $name on $client, whatever it answers */
+    private function lazyCall($client, string $name, array $args) {
+        $refs = [];
+        foreach ($args as $i => $arg) {
+            $refs[$i] = &$args[$i];
+        }
+
+        try {
+            return @$client->$name(...$refs);
+        } catch (Throwable $ex) {
+            return $ex;
+        }
+    }
+
     public function testLazyConnectConstruct() {
         $rc = new RedisCluster(NULL, self::$seeds, 1, 1, true, $this->getAuth(), null, true);
         $this->assertTrue($rc->ping('lazy'));
+    }
+
+    /* Constructing a lazy client, and using what needs no cluster, sends
+     * nothing.  The first command maps the keyspace, once. */
+    public function testLazyConnectSendsNothingUntilUsed() {
+        $this->withSeedCounters(function (array $nodes) {
+            /* A client that maps in its constructor moves the counter */
+            $maps = $this->slotMapRequests($nodes);
+            $class = $this->getRedisClusterClass();
+            $eager = new $class(NULL, self::$seeds, 30, 30, false, $this->getAuth());
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+            $eager->close();
+
+            $maps = $this->slotMapRequests($nodes);
+            $cmds = $this->commandsRun($nodes);
+            $conns = $this->acceptedConnections($nodes);
+
+            $lazy = $this->newLazyInstance();
+            foreach ($this->lazyOfflineCalls() as $name => $args) {
+                $this->lazyCall($lazy, $name, $args);
+            }
+            $this->assertTrue($lazy->setOption(Redis::OPT_PREFIX, 'lazy-prefix:'));
+            $this->assertEquals('lazy-prefix:key', $lazy->_prefix('key'));
+            $this->assertTrue($lazy->setOption(Redis::OPT_PREFIX, ''));
+            unset($lazy);
+
+            $this->assertEquals($maps, $this->slotMapRequests($nodes));
+            $this->assertEquals($cmds, $this->commandsRun($nodes));
+            /* Only the test connects to the nodes while the replicas follow */
+            if ($this->replicasInSync($nodes))
+                $this->assertEquals($conns, $this->acceptedConnections($nodes));
+
+            $lazy = $this->newLazyInstance();
+            $this->assertTrue($lazy->set('{lazy}:key', 'value'));
+            $this->assertEquals('value', $lazy->get('{lazy}:key'));
+            $this->assertEquals(1, $lazy->del('{lazy}:key'));
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+            $this->assertGT($conns, $this->acceptedConnections($nodes));
+
+            /* A transaction without commands needs no cluster either */
+            $maps = $this->slotMapRequests($nodes);
+            $lazy = $this->newLazyInstance();
+            $this->assertEquals($this->redis->multi()->exec(), $lazy->multi()->exec());
+            $this->assertTrue($lazy->multi()->discard());
+            $this->assertEquals(Redis::ATOMIC, $lazy->getMode());
+            $this->assertEquals($maps, $this->slotMapRequests($nodes));
+
+            /* Constructed again without $lazy_connect, it maps there and then */
+            $lazy->__construct(NULL, self::$seeds, 30, 30, false, $this->getAuth());
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+            $this->assertTrue($lazy->ping('{lazy}:key'));
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+        });
+    }
+
+    /* A seed that takes the connection and never answers makes the
+     * constructor throw even when another seed maps the keyspace.  The first
+     * call on a lazy client must throw likewise, before it sends anything. */
+    public function testLazyConnectSeedThatNeverAnswers() {
+        $class = $this->getRedisClusterClass();
+        $silent = stream_socket_server('tcp://127.0.0.1:0');
+        $seeds = [stream_socket_get_name($silent, false), self::$seeds[0]];
+        $key = '{lazy}:counter';
+        $this->redis->del($key);
+        $threw = $counted = 0;
+
+        try {
+            /* The seeds are tried in random order */
+            for ($i = 0; $i < 24; $i++) {
+                $lazy = new $class(NULL, $seeds, 1, 0.1, false, $this->getAuth(), NULL, true);
+                try {
+                    $lazy->incr($key);
+                    $counted++;
+                } catch (Exception $ex) {
+                    $threw++;
+                }
+                $this->assertKeyEqualsWeak($counted, $key);
+                unset($lazy);
+            }
+        } finally {
+            fclose($silent);
+            $this->redis->del($key);
+        }
+
+        $this->assertEquals(24, $threw + $counted);
+        $this->assertGT(0, $threw);
+        $this->assertGT(0, $counted);
+    }
+
+    /* Every public method either works without the cluster or maps the
+     * keyspace when it is the first call on a lazy client, and then throws
+     * what the constructor throws otherwise if no seed answers.  A new method
+     * has to be put on one side or the other. */
+    public function testLazyConnectEveryMethodMapsOrNeedsNoCluster() {
+        /* The generic arguments are built from parameter types */
+        if (PHP_VERSION_ID < 80000)
+            $this->markTestSkipped();
+
+        $offline = $this->lazyOfflineCalls();
+        $uncalled = $this->lazyUncalledMethods();
+        $class = new ReflectionClass($this->getRedisClusterClass());
+
+        $this->withSeedCounters(function (array $nodes) use ($offline, $uncalled, $class) {
+            $unmapped = $mapped = $unclear = [];
+            $this->redis->del($this->redis->keys('{lazy}:*'));
+
+            foreach ($class->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+                $name = strtolower($method->getName());
+                if (in_array($name, $uncalled) || $method->isStatic())
+                    continue;
+
+                $args = $offline[$name] ?? $this->lazyCallArgs($name) ?? $this->lazyGenericArgs($method);
+
+                $maps = $this->slotMapRequests($nodes);
+                $lazy = $this->newLazyInstance();
+                $this->lazyCall($lazy, $name, $args);
+                $did_map = $this->slotMapRequests($nodes) > $maps;
+
+                /* Leave no transaction, watch or subscription behind */
+                $lazy->close();
+                unset($lazy);
+
+                if (isset($offline[$name]) && $did_map) {
+                    $mapped[] = $name;
+                } else if (!isset($offline[$name]) && !$did_map) {
+                    $unmapped[] = $name;
+                }
+
+                if (isset($offline[$name]))
+                    continue;
+
+                $dead = new $class->name(NULL, ['127.0.0.1:1'], 0.05, 0.05, false, NULL, NULL, true);
+                $thrown = $this->lazyCall($dead, $name, $args);
+                if (!$thrown instanceof RedisClusterException || $thrown->getPrevious() ||
+                    $thrown->getMessage() != "Couldn't map cluster keyspace using any provided seed")
+                {
+                    $unclear[] = $name;
+                }
+            }
+
+            $this->redis->del($this->redis->keys('{lazy}:*'));
+
+            $this->assertEquals([], $mapped, 'need no cluster, but mapped the keyspace');
+            $this->assertEquals([], $unmapped, 'did not map the keyspace as the first call');
+            $this->assertEquals([], $unclear, 'did not throw the mapping error, or not it alone');
+        });
+    }
+
+    /* The first call on a lazy client answers what it answers on a client
+     * that mapped in its constructor, with the options set before it. */
+    public function testLazyConnectFirstCallAnswersTheSame() {
+        $master = $this->redis->_masters()[0];
+        $this->redis->del('{lazy}:a', '{lazy}:b', '{lazy}:list');
+        $this->redis->set('{lazy}:a', 'one');
+        $this->redis->set('{lazy}:b', 'two');
+        $this->redis->rpush('{lazy}:list', 'x', 'y');
+        /* Reads go to the replicas only where they have the keys */
+        $nodes = $this->connectToSeeds();
+        $replicated = count($nodes) > count($this->redis->_masters()) &&
+                      $this->replicasInSync($nodes) &&
+                      $this->redis->rawCommand('{lazy}:a', 'WAIT', 1, 1000) >= 1;
+        foreach ($nodes as $node)
+            $node->close();
+
+        $calls = [
+            ['get', ['{lazy}:a']],
+            ['mget', [['{lazy}:a', '{lazy}:b', '{lazy}:none']]],
+            ['exists', ['{lazy}:a', '{lazy}:b']],
+            ['lrange', ['{lazy}:list', 0, -1]],
+            ['keys', ['{lazy}:*']],
+            ['_masters', []],
+            ['ping', ['{lazy}:a']],
+            ['ping', [$master]],
+            ['echo', [$master, 'message']],
+            ['rawcommand', ['{lazy}:a', 'GET', '{lazy}:a']],
+            ['rawcommand', [$master, 'ECHO', 'message']],
+            ['script', [$master, 'exists', sha1('nothing')]],
+            ['watch', ['{lazy}:a', '{lazy}:b']],
+            ['reconnect', []],
+            ['eval', ['return redis.call("GET", KEYS[1])', ['{lazy}:a'], 1]],
+            ['publish', ['{lazy}:channel', 'message']],
+        ];
+
+        $options = [
+            [],
+            [Redis::OPT_SERIALIZER => Redis::SERIALIZER_PHP],
+            [Redis::OPT_READ_TIMEOUT => 5.0],
+        ];
+        if ($replicated) {
+            $options[] = [RedisCluster::OPT_SLAVE_FAILOVER => RedisCluster::FAILOVER_DISTRIBUTE];
+            $options[] = [RedisCluster::OPT_SLAVE_FAILOVER => RedisCluster::FAILOVER_DISTRIBUTE_SLAVES];
+        }
+
+        foreach ([false, true] as $persistent) {
+            foreach ($options as $set) {
+                foreach ($calls as [$name, $args]) {
+                    $class = $this->getRedisClusterClass();
+                    $clients = [
+                        new $class(NULL, self::$seeds, 30, 30, $persistent, $this->getAuth()),
+                        $this->newLazyInstance(NULL, $persistent),
+                    ];
+                    $replies = [];
+
+                    foreach ($clients as $client) {
+                        foreach ($set as $option => $value) {
+                            $this->assertTrue($client->setOption($option, $value));
+                        }
+                        $reply = $this->lazyCall($client, $name, $args);
+                        if (is_array($reply)) sort($reply);
+                        /* Two exceptions are the same by class and message */
+                        if ($reply instanceof Throwable)
+                            $reply = get_class($reply) . ': ' . $reply->getMessage();
+                        $replies[] = $reply;
+                        foreach ($set as $option => $value) {
+                            $this->assertEquals($value, $client->getOption($option));
+                        }
+                        $client->close();
+                    }
+
+                    $this->assertEquals($replies[0], $replies[1],
+                        $name . ' with options ' . json_encode($set));
+                }
+            }
+        }
+
+        /* The same in a transaction, and with a prefix set before the first call */
+        $lazy = $this->newLazyInstance();
+        $this->assertEquals(['one', 2, [true]],
+            [$lazy->multi()->get('{lazy}:a')->llen('{lazy}:list')->exec()[0],
+             $lazy->llen('{lazy}:list'), $lazy->multi()->ping($master)->exec()]);
+
+        $lazy = $this->newLazyInstance();
+        $this->assertTrue($lazy->setOption(Redis::OPT_PREFIX, '{lazy}:'));
+        $this->assertEquals('one', $lazy->get('a'));
+
+        $this->redis->del('{lazy}:a', '{lazy}:b', '{lazy}:list');
+    }
+
+    /* Seeds nobody listens on: the constructor does not throw, every first
+     * call throws what the constructor throws otherwise, and so does the next. */
+    public function testLazyConnectUnreachableSeeds() {
+        $class = $this->getRedisClusterClass();
+        $seeds = ['127.0.0.1:1', '127.0.0.1:2'];
+        $regex = "/Couldn't map cluster keyspace using any provided seed/";
+
+        $this->assertThrowsMatch($seeds, function ($seeds) use ($class) {
+            new $class(NULL, $seeds, 0.05, 0.05, false, $this->getAuth());
+        }, $regex);
+
+        $calls = [
+            ['get', ['key']],
+            ['mget', [['a', 'b']]],
+            ['del', ['a', 'b']],
+            ['ping', ['key']],
+            ['ping', [['127.0.0.1', 1]]],
+            ['info', ['key']],
+            ['rawcommand', ['key', 'GET', 'key']],
+            ['script', ['key', 'flush']],
+            ['keys', ['*']],
+            ['_masters', []],
+            ['watch', ['key']],
+            ['reconnect', []],
+            ['dbsize', ['key']],
+            ['eval', ['return 1']],
+        ];
+
+        foreach ($calls as [$name, $args]) {
+            $lazy = new $class(NULL, $seeds, 0.05, 0.05, false, $this->getAuth(), NULL, true);
+
+            /* Twice: a failed first call leaves the client as it was */
+            for ($i = 0; $i < 2; $i++) {
+                $message = NULL;
+                try {
+                    $lazy->$name(...$args);
+                } catch (RedisClusterException $ex) {
+                    $message = $ex->getMessage();
+                    $this->assertNull($ex->getPrevious());
+                }
+                $this->assertEquals("Couldn't map cluster keyspace using any provided seed",
+                                    $message, "$name, call $i");
+            }
+
+            /* What needs no cluster still works, and so does the destructor */
+            $this->assertEquals(Redis::ATOMIC, $lazy->getMode());
+            $this->assertTrue($lazy->close());
+            unset($lazy);
+        }
+
+        /* Arguments are still checked by the constructor */
+        foreach ([[[], 1, 1], [$seeds, 1e12, 1], [$seeds, 1, 1e12]] as [$bad_seeds, $timeout, $read_timeout]) {
+            $this->assertThrowsMatch(NULL, function () use ($class, $bad_seeds, $timeout, $read_timeout) {
+                new $class(NULL, $bad_seeds, $timeout, $read_timeout, false, NULL, NULL, true);
+            });
+        }
+    }
+
+    /* A lazy client that could not map tries again on the next call */
+    public function testLazyConnectMapsOnceTheSeedsAnswer() {
+        if (!$this->minVersionCheck('6.0.0'))
+            $this->markTestSkipped();
+
+        $class = $this->getRedisClusterClass();
+        $user = 'lazy-' . uniqid();
+
+        /* Without the slot cache, so that the client has to ask a seed */
+        $this->withSeedCounters(function (array $nodes) use ($class, $user) {
+            try {
+                /* The user does not exist yet, so no seed lets the client in */
+                $lazy = new $class(NULL, self::$seeds, 30, 30, false, [$user, 'lazy-pass'], NULL, true);
+                for ($i = 0; $i < 2; $i++) {
+                    $this->assertThrowsMatch($lazy, function ($lazy) {
+                        $lazy->get('{lazy}:key');
+                    });
+                }
+
+                foreach ($nodes as $node) {
+                    $this->assertTrue($node->acl('SETUSER', $user, 'on', '>lazy-pass', '~*', '+@all'));
+                }
+
+                $this->assertFalse($lazy->get('{lazy}:key'));
+                $this->assertEquals(count($this->redis->_masters()), count($lazy->_masters()));
+            } finally {
+                foreach ($nodes as $node) {
+                    $node->acl('DELUSER', $user);
+                }
+            }
+        });
+    }
+
+    /* Lazy clients store the slot cache and load it, as other clients do */
+    public function testLazyConnectSlotCache() {
+        $this->withSeedCounters(function (array $nodes) {
+            /* Seeds no other test uses, so the cache starts out empty */
+            $seeds = array_slice(self::$seeds, 1, 2);
+            if ( ! $seeds)
+                $this->markTestSkipped('Requires more than one seed');
+            $class = $this->getRedisClusterClass();
+            $maps = $this->slotMapRequests($nodes);
+
+            for ($i = 0; $i < 5; $i++) {
+                $lazy = $this->newLazyInstance($seeds);
+                $this->assertEquals(count($this->redis->_masters()), count($lazy->_masters()));
+                $this->assertTrue($lazy->ping("key:$i"));
+                unset($lazy);
+            }
+
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+
+            /* A client that maps in its constructor finds the stored map */
+            $eager = new $class(NULL, $seeds, 30, 30, false, $this->getAuth());
+            $this->assertTrue($eager->ping('key'));
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+
+            /* The cache is consulted when the client maps, not when it is made */
+            ini_set('redis.clusters.cache_slots', 0);
+            $lazy = $this->newLazyInstance($seeds);
+            ini_set('redis.clusters.cache_slots', 1);
+            $this->assertTrue($lazy->ping('key'));
+            $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+
+            $lazy = $this->newLazyInstance($seeds);
+            ini_set('redis.clusters.cache_slots', 0);
+            $this->assertTrue($lazy->ping('key'));
+            $this->assertEquals($maps + 2, $this->slotMapRequests($nodes));
+        }, 1);
+    }
+
+    /* redis.clusters.lazyconnect does for a named cluster what the
+     * constructor argument does */
+    public function testLazyConnectNamedCluster() {
+        $this->getAuthParts($user, $pass);
+        $class = $this->getRedisClusterClass();
+        $names = ['seeds', 'timeout', 'read_timeout', 'auth', 'lazyconnect'];
+        $prev = [];
+        foreach ($names as $name) {
+            $prev[$name] = ini_get("redis.clusters.$name");
+        }
+
+        try {
+            $this->withSeedCounters(function (array $nodes) use ($class, $user, $pass) {
+                $user = rawurlencode((string)$user);
+                $pass = rawurlencode((string)$pass);
+                $seeds = [];
+                foreach (['lazy', 'eager'] as $cluster) {
+                    foreach (self::$seeds as $seed) {
+                        $seeds[] = $cluster . '[]=' . $seed;
+                    }
+                }
+                ini_set('redis.clusters.seeds', implode('&', $seeds));
+                ini_set('redis.clusters.timeout', 'lazy=30&eager=30');
+                ini_set('redis.clusters.read_timeout', 'lazy=30&eager=30');
+                if ($user && $pass) {
+                    ini_set('redis.clusters.auth', "lazy[]=$user&lazy[]=$pass&eager[]=$user&eager[]=$pass");
+                } else if ($pass) {
+                    ini_set('redis.clusters.auth', "lazy=$pass&eager=$pass");
+                }
+                ini_set('redis.clusters.lazyconnect', 'lazy=1&eager=0');
+
+                $maps = $this->slotMapRequests($nodes);
+                $lazy = new $class('lazy');
+                $this->assertEquals($maps, $this->slotMapRequests($nodes));
+                $this->assertTrue($lazy->ping('key'));
+                $this->assertEquals($maps + 1, $this->slotMapRequests($nodes));
+
+                $eager = new $class('eager');
+                $this->assertEquals($maps + 2, $this->slotMapRequests($nodes));
+                $this->assertTrue($eager->ping('key'));
+            });
+        } finally {
+            foreach ($prev as $name => $value) {
+                ini_set("redis.clusters.$name", $value);
+            }
+        }
+    }
+
+    /* The properties a subclass declares are its own, lazy or not */
+    public function testLazyConnectSubclassProperties() {
+        foreach ([false, true] as $lazy) {
+            $client = new class(NULL, self::$seeds, 30, 30, false, $this->getAuth(), NULL, $lazy) extends RedisCluster {
+                public $first = 'first declared property';
+                public $second = 'second declared property';
+                public $third = [1, 2, 3];
+                public $fourth = 4;
+            };
+
+            $this->assertEquals(['first declared property', 'second declared property', [1, 2, 3], 4],
+                [$client->first, $client->second, $client->third, $client->fourth]);
+
+            $client->first = $client->second = $client->third = $client->fourth = 0;
+            $this->assertTrue($client->ping('key'));
+            $this->assertEquals(count($this->redis->_masters()), count($client->_masters()));
+            $this->assertEquals([0, 0, 0, 0],
+                [$client->first, $client->second, $client->third, $client->fourth]);
+        }
     }
 
     protected function execWaitAOF() {

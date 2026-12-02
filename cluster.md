@@ -33,7 +33,7 @@ $obj_cluster = new RedisCluster(NULL, ["host:7000", "host:7001"], 1.5, 1.5, true
 ```
 
 #### Loading a cluster configuration by name
-In order to load a named array, one must first define the seed nodes in redis.ini.  The following lines would define the cluster 'mycluster', and be lazy-loaded automatically by phpredis.
+In order to load a named array, one must first define the seed nodes in redis.ini.  The following lines would define the cluster 'mycluster', and be loaded automatically by phpredis.  The `lazyconnect` line is optional and does for a named cluster what the `$lazy_connect` argument does.
 
 ```ini
 # In redis.ini
@@ -54,7 +54,14 @@ $obj_cluster = new RedisCluster('mycluster');
 
 On construction, the RedisCluster class will iterate over the provided seed nodes until it can attain a connection to the cluster and run CLUSTER SLOTS to map every node in the cluster locally.  Once the keyspace is mapped, RedisCluster will only connect to nodes when it needs to (e.g. you're getting a key that we believe is on that node.)
 
-If `lazy_connect` is enabled, the initial keyspace mapping is deferred until the first command is issued. This can reduce startup overhead when many cluster objects are created but not immediately used. If slot caching is enabled (see below), lazy connect will also skip loading from cache at construction time and will instead map or load the cache upon first use.
+### Lazy connect
+
+With `$lazy_connect` set to `true` (or `redis.clusters.lazyconnect` for a named cluster), the constructor only checks its arguments and keeps the seeds.  Nothing is sent until the object is used: the first call that needs the cluster maps the keyspace, exactly as the constructor does otherwise, and from then on the object behaves like any other.  This saves the connection and the round trip for objects that are created but not used in a request.
+
+* The error for seeds that cannot be reached moves with the mapping: the constructor does not throw `Couldn't map cluster keyspace using any provided seed`, the first call that needs the cluster does.  The object stays usable, and the next call tries the seeds again.
+* Calls that do not need the cluster do not connect: `setOption()`, `getOption()`, `_prefix()`, `_serialize()` and the other helpers, `multi()`, `getMode()`, `getLastError()`, `clearLastError()`, the transferred-bytes counters and `close()`.  Options set before the first command apply to it.
+* Everything that talks to the cluster maps first, including `_masters()`, `keys()`, `watch()`, `reconnect()` and commands sent to a node given as `[host, port]`.
+* With slot caching enabled (see below), the cached map is looked up, and stored, when the object maps rather than when it is constructed.
 
 ## Slot caching
 Each time the `RedisCluster` class is constructed from scratch, phpredis needs to execute a `CLUSTER SLOTS` command to map the keyspace.  Although this isn't an expensive command, it does require a round trip for each newly created object, which is inefficient.  Starting from PhpRedis 5.0.0 these slots can be cached by setting `redis.clusters.cache_slots = 1` in `php.ini`.

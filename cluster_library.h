@@ -201,11 +201,13 @@ typedef struct redisCluster {
     unsigned short     redir_slot;
     unsigned short     redir_port;
 
+    /* Set while a cluster constructed with lazy_connect has not mapped its
+     * keyspace yet, along with the slot cache key of its seeds */
+    zend_bool lazy;
+    zend_string *lazy_key;
+
     /* Zend object handler */
     zend_object std;
-
-    /* If true, defer initial keyspace mapping until first command */
-    short lazy_connect;
 } redisCluster;
 
 static zend_always_inline zend_bool
@@ -408,6 +410,15 @@ PHP_REDIS_API redisCluster *cluster_create(double timeout, double read_timeout,
 PHP_REDIS_API void cluster_free(redisCluster *c, int free_ctx);
 PHP_REDIS_API void cluster_init_seeds(redisCluster *c, zend_string *const *seeds, uint32_t nseeds);
 REDIS_NODISCARD PHP_REDIS_API int cluster_map_keyspace(redisCluster *c);
+REDIS_NODISCARD PHP_REDIS_API int cluster_map_lazy(redisCluster *c);
+
+/* Anything that reads the slot map or the node list calls this first, so a
+ * lazy cluster maps its keyspace on first use. */
+REDIS_NODISCARD static zend_always_inline int
+cluster_ensure_mapped(redisCluster *c)
+{
+    return EXPECTED(!c->lazy) ? SUCCESS : cluster_map_lazy(c);
+}
 PHP_REDIS_API void cluster_free_node(redisClusterNode *node);
 
 /* Functions for interacting with cached slots maps */

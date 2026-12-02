@@ -996,6 +996,8 @@ cluster_free(redisCluster *c, int free_ctx)
         zend_string_release(c->cache_key);
     }
 
+    if (c->lazy_key) zend_string_release(c->lazy_key);
+
     /* Free structure itself */
     if (free_ctx) efree(c);
 }
@@ -1228,6 +1230,32 @@ PHP_REDIS_API int cluster_map_keyspace(redisCluster *c) {
         CLUSTER_THROW_EXCEPTION("Couldn't map cluster keyspace using any provided seed", 0);
         return FAILURE;
     }
+
+    return SUCCESS;
+}
+
+/* First use of a cluster constructed with lazy_connect: get the slot map from
+ * the slot cache or from a seed, as the constructor does otherwise.  On failure
+ * the cluster stays lazy, so the next command tries again. */
+PHP_REDIS_API int cluster_map_lazy(redisCluster *c) {
+    const zend_bool caching = cluster_caching_enabled();
+    const redisCachedCluster *cc;
+
+    if (caching && (cc = cluster_cache_load(c->lazy_key))) {
+        /* A cached map brings its own seeds */
+        zend_hash_clean(c->seeds);
+        cluster_init_cache(c, cc);
+    } else if (cluster_map_keyspace(c) == FAILURE || EG(exception)) {
+        /* A seed that threw fails the constructor even if a later seed
+         * answered, so it fails this call too, before anything is sent */
+        return FAILURE;
+    } else if (caching) {
+        cluster_cache_store(c->lazy_key, c->nodes);
+    }
+
+    zend_string_release(c->lazy_key);
+    c->lazy_key = NULL;
+    c->lazy = 0;
 
     return SUCCESS;
 }
@@ -1765,16 +1793,9 @@ PHP_REDIS_API short cluster_send_command(redisCluster *c, short slot, const char
                                          int cmd_len)
 {
     int resp, timedout = 0;
-    const redisCachedCluster *cc;
 
-    if (slot >= 0 && slot < REDIS_CLUSTER_SLOTS && !cluster_slot(c, slot) && c->lazy_connect) {
-        if (cluster_caching_enabled() && (cc = cluster_cache_load(c->cache_key))) {
-            cluster_init_cache(c, cc);
-        }
-
-        if (!cluster_slot(c, slot) && cluster_map_keyspace(c) == FAILURE) {
-            return -1;
-        }
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        return -1;
     }
 
     if (slot < 0 || slot >= REDIS_CLUSTER_SLOTS || !cluster_slot(c, slot)) {

@@ -257,6 +257,9 @@ static void redis_cluster_init(redisCluster *c, HashTable *ht_seeds, double time
         return;
     }
 
+    /* Not the first call if the object is constructed again */
+    redis_sock_free_auth(c->flags);
+
     if (user && ZSTR_LEN(user))
         c->flags->user = zend_string_copy(user);
     if (pass && ZSTR_LEN(pass))
@@ -269,24 +272,36 @@ static void redis_cluster_init(redisCluster *c, HashTable *ht_seeds, double time
     c->flags->read_timeout = read_timeout;
     c->flags->persistent = persistent;
     c->waitms = (long)(1000 * (timeout + read_timeout));
-    c->lazy_connect = lazy_connect ? 1 : 0;
+
+    /* Constructed again: whether to map now is decided afresh */
+    if (c->lazy_key) {
+        zend_string_release(c->lazy_key);
+        c->lazy_key = NULL;
+    }
+    c->lazy = 0;
+
+    /* A lazy cluster only keeps its seeds: the first command maps the
+     * keyspace, see cluster_map_lazy() */
+    if (lazy_connect) {
+        cluster_init_seeds(c, seeds, nseeds);
+        c->lazy_key = cluster_hash_seeds(seeds, nseeds);
+        c->lazy = 1;
+        goto cleanup;
+    }
 
     /* Attempt to load slots from cache if caching is enabled */
     if (cluster_caching_enabled()) {
+        /* Exit early if we can load from cache */
         hash = cluster_hash_seeds(seeds, nseeds);
-
-        if (c->lazy_connect) {
-            c->cache_key = zend_string_copy(hash);
-        } else if ((cc = cluster_cache_load(hash))) {
-            /* Exit early if we can load from cache */
+        if ((cc = cluster_cache_load(hash))) {
             cluster_init_cache(c, cc);
             goto cleanup;
         }
     }
 
-    /* Initialize seeds and attempt to map keyspace unless lazy */
+    /* Initialize seeds and attempt to map keyspace */
     cluster_init_seeds(c, seeds, nseeds);
-    if (!c->lazy_connect && cluster_map_keyspace(c) == SUCCESS && hash)
+    if (cluster_map_keyspace(c) == SUCCESS && hash)
         cluster_cache_store(hash, c->nodes);
 
 cleanup:
@@ -351,11 +366,11 @@ static void redis_cluster_load(redisCluster *c, const char *name, int name_len) 
     }
 
     /* Lazy connect */
-    if ((iptr = INI_STR("redis.clusters.lazyconnect")) != NULL) {
+    if ((iptr = zend_ini_string_literal("redis.clusters.lazyconnect")) != NULL) {
         array_init(&z_tmp);
         sapi_module.treat_data(PARSE_STRING, estrdup(iptr), &z_tmp);
         redis_conf_bool(Z_ARRVAL(z_tmp), name, name_len, &lazy_connect);
-        zval_dtor(&z_tmp);
+        zval_ptr_dtor_nogc(&z_tmp);
     }
 
     /* Attempt to create/connect to the cluster */
@@ -426,6 +441,10 @@ PHP_METHOD(RedisCluster, reconnect) {
     redisCluster *c = GET_CONTEXT();
 
     ZEND_PARSE_PARAMETERS_NONE();
+
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        RETURN_FALSE;
+    }
 
     if (zend_hash_num_elements(c->nodes) == 0) {
         CLUSTER_THROW_EXCEPTION("Not connected", 0);
@@ -1002,6 +1021,10 @@ PHP_METHOD(RedisCluster, keys) {
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_STR(pat)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        RETURN_FALSE;
+    }
 
     /* Prefix and then build our command */
     cmd = redis_cmd_create_literal(c->flags, "KEYS");
@@ -2171,8 +2194,12 @@ PHP_METHOD(RedisCluster, _unpack) {
 
 /* {{{ proto array RedisCluster::_masters() */
 PHP_METHOD(RedisCluster, _masters) {
-    const redisCluster *c = GET_CONTEXT();
+    redisCluster *c = GET_CONTEXT();
     const redisClusterNode *node;
+
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        RETURN_FALSE;
+    }
 
     array_init(return_value);
 
@@ -2262,6 +2289,11 @@ PHP_METHOD(RedisCluster, watch) {
     ZEND_PARSE_PARAMETERS_START(1, -1)
         Z_PARAM_VARIADIC('+', argv, argc)
     ZEND_PARSE_PARAMETERS_END();
+
+    /* The keys are grouped by the node that serves them */
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        RETURN_FALSE;
+    }
 
     ht_dist = cluster_dist_create();
     RETVAL_FALSE;
@@ -2402,13 +2434,18 @@ PHP_METHOD(RedisCluster, discard) {
 
 /* Get a slot either by key (string) or host/port array */
 static short
-cluster_cmd_get_slot(const redisCluster *c, zval *z_arg)
+cluster_cmd_get_slot(redisCluster *c, zval *z_arg)
 {
     size_t key_len;
     const zval *z_host, *z_port;
     short slot;
     char *key;
     zend_string *zstr;
+
+    /* A node given as [host, port] is looked up in the slot map */
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        return -1;
+    }
 
     /* If it's a string, treat it as a key.  Otherwise, look for a two
      * element array */
@@ -2631,6 +2668,11 @@ static void cluster_kscan_cmd(INTERNAL_FUNCTION_PARAMETERS,
         Z_PARAM_LONG(count)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
+    /* A failed mapping is thrown as it is, not as a failed SCAN */
+    if (cluster_ensure_mapped(c) == FAILURE) {
+        RETURN_FALSE;
+    }
+
     /* Treat as readonly */
     c->readonly = 1;
 
@@ -2820,6 +2862,7 @@ PHP_METHOD(RedisCluster, scan) {
 
         if ((slot = cluster_cmd_get_slot(c, z_node)) < 0) {
            redis_cmd_free(cmd);
+           if (pat_free) efree(pat);
            RETURN_FALSE;
         }
 
@@ -3220,6 +3263,7 @@ void cluster_gen_wait_cmd(INTERNAL_FUNCTION_PARAMETERS, const char *kw,
 
     cmd->slot = cluster_cmd_get_slot(c, node);
     if (cmd->slot < 0) {
+        redis_cmd_free(cmd);
         RETURN_FALSE;
     }
 

@@ -55,6 +55,24 @@ class RedisCluster {
      */
     public const FAILOVER_DISTRIBUTE_SLAVES = UNKNOWN;
 
+    /**
+     * Create a RedisCluster object from seeds, or from the settings of a
+     * named cluster in php.ini.
+     *
+     * @param string|null $name         The name of a cluster defined in php.ini, or null to use $seeds.
+     * @param array|null  $seeds        Nodes of the cluster as "host:port" strings.
+     * @param int|float   $timeout      The connect timeout in seconds.
+     * @param int|float   $read_timeout The read timeout in seconds.
+     * @param bool        $persistent   Whether to use persistent connections.
+     * @param mixed       $auth         A password, or an array of [username, password].
+     * @param array|null  $context      Stream context (TLS) options.
+     * @param bool        $lazy_connect Whether to map the keyspace on first use instead of here.
+     *                                  Nothing is sent until then, and unreachable seeds make the
+     *                                  first command throw rather than the constructor.
+     *
+     * @throws RedisClusterException if the arguments are invalid or, without $lazy_connect,
+     *                               the keyspace cannot be mapped.
+     */
     public function __construct(string|null $name, ?array $seeds = null, int|float $timeout = 0, int|float $read_timeout = 0, bool $persistent = false, #[\SensitiveParameter] mixed $auth = null, ?array $context = null, bool $lazy_connect = false);
 
     /**
